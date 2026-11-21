@@ -4,8 +4,10 @@ After=network.target
 
 [Service]
 Type=simple
-User=execsnap
-Group=execsnap
+# CRIU dump/restore is privileged. Run only on a dedicated host and expose the
+# loopback API through a mutually-authenticated TLS reverse proxy.
+User=root
+Group=root
 Environment=EXECSNAP_STORE=/var/lib/execsnap
 Environment=EXECSNAP_TOKEN_FILE=/etc/execsnap/api.token
 ExecStart=/usr/local/bin/python3 /opt/execsnap/execsnap_service.py
@@ -14,7 +16,15 @@ RestartSec=5
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
 ReadWritePaths=/var/lib/execsnap
+ReadWritePaths=/var/log/execsnap
 
 [Install]
 WantedBy=multi-user.target
