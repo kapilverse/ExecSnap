@@ -3,11 +3,32 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from http.server import ThreadingHTTPServer
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+import json
+import threading
+import time
 
 import execsnap_service
 
 
 class ServiceTests(unittest.TestCase):
+    def start_api(self, temporary):
+        settings = execsnap_service.Settings(Path(temporary) / "store", Path(temporary) / "token",
+                                             Path(temporary) / "control.db")
+        previous_root = execsnap_service.execsnap.ROOT
+        execsnap_service.execsnap.ROOT = settings.store
+        operations = execsnap_service.OperationStore(settings.database)
+        worker = execsnap_service.OperationWorker(operations)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), execsnap_service.make_handler(settings, operations, worker, "t" * 32))
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        def stop():
+            server.shutdown(); server.server_close(); thread.join(timeout=2)
+            execsnap_service.execsnap.ROOT = previous_root
+        self.addCleanup(stop)
+        return f"http://127.0.0.1:{server.server_port}", operations
+
     def test_operation_ledger_persists_and_marks_interrupted_work_failed(self):
         with tempfile.TemporaryDirectory() as temporary:
             database = Path(temporary) / "control.db"
@@ -93,6 +114,25 @@ class ServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "retain_days"):
             execsnap_service.validate_request({"kind": "prune_operations", "retain_days": 0})
         execsnap_service.validate_request({"kind": "prune_operations", "retain_days": 30, "apply": False})
+
+    def test_http_api_requires_token_and_completes_durable_operation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            url, operations = self.start_api(temporary)
+            self.assertEqual(json.loads(urlopen(url + "/healthz").read())["status"], "ok")
+            request = Request(url + "/v1/operations", data=b'{"kind":"fsck"}', method="POST",
+                              headers={"Content-Type": "application/json"})
+            with self.assertRaises(HTTPError) as rejected:
+                urlopen(request)
+            self.assertEqual(rejected.exception.code, 401)
+            request.add_header("Authorization", "Bearer " + "t" * 32)
+            accepted = json.loads(urlopen(request).read())
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                item = operations.get(accepted["id"])
+                if item["state"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.01)
+            self.assertEqual(operations.get(accepted["id"])["state"], "succeeded")
 
 
 if __name__ == "__main__":
