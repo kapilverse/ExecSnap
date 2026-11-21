@@ -330,15 +330,27 @@ def stop_run(args):
     print(f"stopped {args.name} pid={pid}")
 
 
+def workspace_visible(pid, source, target):
+    # Resolve through the workload's root to inspect its mount namespace.
+    workload_path = Path(f"/proc/{pid}/root") / target.relative_to("/")
+    return os.path.samestat(source.stat(), workload_path.stat())
+
+
 def attach_workspace(args):
     if sys.platform != "linux":
         raise RuntimeError("workspace attachment requires Linux")
     if shutil.which("nsenter") is None or shutil.which("mount") is None:
         raise RuntimeError("workspace attachment requires nsenter and mount")
+    snapshot_path(args.run)
+    snapshot_path(args.workspace)
     run_path, run_data = run_metadata(args.run)
     pid = run_data.get("workload_pid", run_data.get("pid"))
     if not process_alive(pid):
         raise RuntimeError(f"run is not alive: {args.run}")
+    if run_data.get("isolation_mode") != "criu-ns-pid-mount":
+        raise ValueError("workspace attachment requires a branch restored with branch-run")
+    if os.readlink(f"/proc/{pid}/ns/mnt") == os.readlink("/proc/self/ns/mnt"):
+        raise RuntimeError("cannot attach a workspace in the caller's mount namespace")
     workspace_dir = ROOT / "workspaces" / args.workspace
     metadata_path = workspace_dir / "workspace.json"
     data_dir = workspace_dir / "data"
@@ -349,26 +361,25 @@ def attach_workspace(args):
     if not isinstance(snapshot_name, str):
         raise ValueError("run was not restored from a snapshot")
     snapshot_data = read_ref(snapshot_name)
-    if snapshot_data.get("files_object") != workspace_data.get("files_object"):
+    if not snapshot_data.get("files_object") or snapshot_data.get("files_object") != workspace_data.get("files_object"):
         raise ValueError("workspace and runtime snapshot have different filesystem objects")
     original = workspace_data.get("original_path")
-    if not isinstance(original, str):
+    if not isinstance(original, str) or original != snapshot_data.get("files_source"):
         raise ValueError("workspace snapshot has no original application-data path")
     mount_target = Path(original)
     if not mount_target.is_absolute() or mount_target == Path("/") or not mount_target.is_dir():
         raise ValueError("workspace mount target must be an existing absolute directory other than /")
+    source = data_dir.resolve()
     os.kill(pid, SIGSTOP)
-    attached = False
     try:
-        command("nsenter", "-t", str(pid), "-m", "--", "mount", "--bind",
-                str(data_dir.resolve()), str(mount_target))
-        command("nsenter", "-t", str(pid), "-m", "--", "mountpoint", "-q",
-                str(mount_target))
-        attached = True
+        if not workspace_visible(pid, source, mount_target):
+            command("nsenter", "-t", str(pid), "-m", "--", "mount", "--make-rprivate", "/")
+            command("nsenter", "-t", str(pid), "-m", "--", "mount", "--bind",
+                    str(source), str(mount_target))
+            if not workspace_visible(pid, source, mount_target):
+                raise RuntimeError(f"branch {args.run} cannot see workspace {args.workspace} at {mount_target}")
     finally:
         os.kill(pid, SIGCONT)
-    if not attached:
-        raise RuntimeError("workspace mount did not complete")
     run_data["workspace"] = args.workspace
     run_data["workspace_path"] = str(data_dir.resolve())
     run_data["workspace_target"] = str(mount_target)
