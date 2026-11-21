@@ -1,0 +1,11 @@
+[Unit]
+Description=ExecSnap verified offline backup
+After=local-fs.target
+ConditionPathExists=/opt/execsnap/backup_store.py
+
+[Service]
+Type=oneshot
+Environment=EXECSNAP_PROJECT_DIR=/opt/execsnap
+Environment=EXECSNAP_STORE=/var/lib/execsnap
+Environment=EXECSNAP_BACKUP_DIR=/srv/execsnap-backups
+ExecStart=/bin/bash /opt/execsnap/deploy/daily_backup.sh
