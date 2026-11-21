@@ -1,5 +1,58 @@
 # Execsnap prototype
 
+## Production single-host deployment (in progress)
+
+The CRIU engine is being promoted into a single-host service before any
+distributed-cluster work begins. `execsnap_service.py` supplies the control
+plane: a loopback-only authenticated HTTP API, a SQLite operation ledger that
+survives restarts, a single-owner store lock, rotating structured logs, and
+health/readiness endpoints. The service currently exposes asynchronous
+operations (`verify`, `fsck`, `checkpoint`, `restore`, `branch`, and `stop`).
+Every accepted operation receives a durable ID and is serialized through the
+single worker. Poll `GET /v1/operations/<id>` for its result. Checkpoint and
+restore naturally remain workload- and kernel-dependent because CRIU is.
+
+`GET /healthz` is unauthenticated for a local load balancer. Authenticated
+`GET /readyz` checks that CRIU exists and that the store can create and fsync a
+file. Authenticated `GET /metrics` emits Prometheus text metrics for durable
+operation states and the store filesystem's capacity. Do not expose any of
+these endpoints directly to the internet; the service only accepts loopback
+binds, so place a hardened TLS reverse proxy in front of it.
+
+### Offline disaster-recovery backup
+
+Stop the ExecSnap service, then run the backup tool. It acquires the same
+single-owner store lock, runs `fsck`, and refuses a corrupt store. A new
+compressed archive is written atomically with a manifest of every backed-up
+file and its hash. It backs up immutable engine data (`refs`, `objects`,
+`files`, and `deltas`), not transient operation logs, runtime PIDs, or live
+workspaces.
+
+```bash
+sudo EXECSNAP_STORE=/var/lib/execsnap python3 backup_store.py /srv/backups/execsnap-$(date +%F).tar.gz
+```
+
+Restore only into a new, empty store path. The restore command rejects unsafe
+archive paths, links, unexpected files, and any byte or hash that differs from
+the signed-in-manifest data before atomically publishing the recovered store.
+
+```bash
+sudo python3 restore_backup.py /srv/backups/execsnap-2026-11-21.tar.gz /var/lib/execsnap-restored
+sudo EXECSNAP_STORE=/var/lib/execsnap-restored python3 execsnap.py fsck
+```
+
+The GitHub Actions workflow runs the portable unit suite on supported Linux
+Python versions for every pull request and commit to `main`. Live CRIU restore
+tests still need a privileged Linux runner and are not claimed by that CI job.
+
+For a Linux host, create a dedicated `execsnap` account, make the store owned
+by that account, and create `/etc/execsnap/api.token` containing a random token
+of at least 32 characters with mode `0600`. Deploy
+`deploy/execsnap.service`, then put TLS, network access control, and rate
+limits at a local reverse proxy. The daemon refuses to bind to a non-loopback
+address itself. Set the environment variables in
+`deploy/execsnap.env.example` through systemd before starting it.
+
 Use `python3 execsnap.py inspect base` to view verified snapshot metadata, file hashes, and byte counts. Use `python3 execsnap.py fsck` to audit all stored objects and references. The audit reports malformed references, missing objects, corruption, and unreferenced objects without deleting anything. Integrity errors produce a nonzero exit status. Run the audit while the store is idle; it is not a transactional view of concurrent writers.
 
 Run `sudo python3 execsnap.py doctor` on Linux before checkpointing. It checks CRIU availability and kernel prerequisites. A passing check does not guarantee that a particular workload is supported.
