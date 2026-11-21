@@ -77,6 +77,23 @@ class ServiceTests(unittest.TestCase):
             self.assertIn('execsnap_operations{state="failed"} 0', metrics)
             self.assertIn('execsnap_store_bytes{kind="free"}', metrics)
 
+    def test_terminal_retention_is_dry_run_until_explicitly_applied(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = execsnap_service.OperationStore(Path(temporary) / "control.db")
+            operation_id = store.create("fsck", {"kind": "fsck"})
+            store.transition(operation_id, "running")
+            store.transition(operation_id, "succeeded", result={"ok": True})
+            candidates = store.prune_terminal(float("inf"), apply=False)
+            self.assertEqual([item["id"] for item in candidates], [operation_id])
+            self.assertIsNotNone(store.get(operation_id))
+            store.prune_terminal(float("inf"), apply=True)
+            self.assertIsNone(store.get(operation_id))
+
+    def test_prune_request_requires_safe_retention_window(self):
+        with self.assertRaisesRegex(ValueError, "retain_days"):
+            execsnap_service.validate_request({"kind": "prune_operations", "retain_days": 0})
+        execsnap_service.validate_request({"kind": "prune_operations", "retain_days": 30, "apply": False})
+
 
 if __name__ == "__main__":
     unittest.main()

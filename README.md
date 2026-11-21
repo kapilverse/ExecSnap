@@ -12,6 +12,28 @@ Every accepted operation receives a durable ID and is serialized through the
 single worker. Poll `GET /v1/operations/<id>` for its result. Checkpoint and
 restore naturally remain workload- and kernel-dependent because CRIU is.
 
+Use the `prune_operations` API operation to manage the SQLite control-plane
+ledger. It is a dry run unless `"apply": true` is supplied and removes only
+old succeeded/failed operation records; it never deletes snapshots, objects,
+deltas, workspaces, or backups. For example:
+
+```json
+{"kind":"prune_operations","retain_days":30,"apply":false}
+```
+
+Snapshot deletion and immutable-object garbage collection are separate,
+explicit CLI maintenance operations. Both dry-run by default. A snapshot with
+branch or incremental-delta dependents cannot be deleted. After deleting only
+unneeded leaf snapshot references, inspect `gc` output and rerun with `--apply`
+to remove unreferenced verified objects:
+
+```bash
+python3 execsnap.py delete-snapshot obsolete-release
+python3 execsnap.py delete-snapshot obsolete-release --apply
+python3 execsnap.py gc
+python3 execsnap.py gc --apply
+```
+
 `GET /healthz` is unauthenticated for a local load balancer. Authenticated
 `GET /readyz` checks that CRIU exists and that the store can create and fsync a
 file. Authenticated `GET /metrics` emits Prometheus text metrics for durable
@@ -44,6 +66,10 @@ sudo EXECSNAP_STORE=/var/lib/execsnap-restored python3 execsnap.py fsck
 The GitHub Actions workflow runs the portable unit suite on supported Linux
 Python versions for every pull request and commit to `main`. Live CRIU restore
 tests still need a privileged Linux runner and are not claimed by that CI job.
+The separately triggered `Privileged CRIU integration` workflow runs those
+tests only on a disposable self-hosted runner carrying the `execsnap-criu`
+label. See [deploy/OPERATIONS.md](deploy/OPERATIONS.md) for host setup,
+security boundaries, backup/restore, and incident response.
 
 For a Linux host, create a dedicated `execsnap` account, make the store owned
 by that account, and create `/etc/execsnap/api.token` containing a random token
