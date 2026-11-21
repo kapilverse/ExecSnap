@@ -74,7 +74,20 @@ def main():
         a_path = store / "workspaces/a/data/state.json"
         b_path = store / "workspaces/b/data/state.json"
         before = json.loads(b_path.read_text())["counter"]
-        cli("checkpoint-branch", "a", "generation-2")
+        cli("checkpoint-branch", "a", "generation-2-delta", "--incremental")
+        cli("restore-delta", "generation-2-delta")
+        direct, = (store / "operations").glob("restore-delta-*")
+        pid = int((direct / "pid").read_text())
+        branches.append(("direct", pid, os.readlink(f"/proc/{pid}/ns/pid")))
+        captured_direct = wait_state(direct / "files/state.json", "a")
+        (direct / "files/mode.txt").write_text("direct\n")
+        direct_state = wait_state(direct / "files/state.json", "direct")
+        if direct_state["token"] != a["token"] or direct_state["counter"] <= captured_direct["counter"]:
+            raise RuntimeError("direct delta restore lost worker state")
+        if (data / "state.json").exists() or (a_path.parent / "mode.txt").read_text().strip() != "a":
+            raise RuntimeError("direct delta restore leaked workspace writes")
+        print("PASS: direct delta restore resumed in its own writable workspace")
+        cli("expand-checkpoint", "generation-2-delta", "generation-2")
         cli("verify", "generation-2")
         cli("workspace", "generation-2", "c")
         child = store / "workspaces/c/data"

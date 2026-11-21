@@ -1,0 +1,53 @@
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+import execsnap
+
+
+class IncrementalTests(unittest.TestCase):
+    def test_restores_changed_page_and_file_tree(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(execsnap, "ROOT", Path(tmp)/"store"):
+            root = Path(tmp)
+            images = root / "images"
+            images.mkdir()
+            original = b"a" * 8192
+            (images / "pages-1.img").write_bytes(original)
+            parent = execsnap.digest(images)
+            dest = execsnap.ROOT / "objects" / parent
+            dest.parent.mkdir(parents=True)
+            images.rename(dest)
+            files = root / "data"
+            files.mkdir()
+            (files / "removed").write_text("old")
+            execsnap.publish_ref("base", {"object": parent, "files_object": execsnap.capture_files(files),
+                                          "files_source": str(files)})
+            images.mkdir()
+            updated = original[:4096] + b"x" * 4096
+            (images / "pages-1.img").write_bytes(updated)
+            (files / "removed").unlink()
+            (files / "empty").mkdir()
+            key = execsnap.digest(images)
+            meta = {"object": key, "files_object": execsnap.files_digest(files), "branched_from": "base",
+                    "files_source": str(files)}
+            execsnap.save_delta("delta", "base", images, files, meta)
+            import zipfile
+            with zipfile.ZipFile(execsnap.ROOT / "deltas/delta.zip") as archive:
+                payload = sum(i.file_size for i in archive.infolist() if i.filename not in ("header", "manifest"))
+                self.assertEqual(payload, 4096)
+            with patch.object(execsnap.sys, "platform", "linux"), patch.object(execsnap, "restore_images") as launch:
+                execsnap.restore_delta(SimpleNamespace(delta="delta"))
+                _, _, private_images, sandbox, (private_files, mount_at) = launch.call_args.args
+                self.assertTrue(sandbox)
+                self.assertEqual(mount_at, files)
+                self.assertEqual((private_images / "pages-1.img").read_bytes(), updated)
+                (private_files / "local-edit").write_text("first restore")
+                execsnap.restore_delta(SimpleNamespace(delta="delta"))
+                second_files, _ = launch.call_args.args[-1]
+                self.assertFalse((second_files / "local-edit").exists())
+            self.assertFalse((execsnap.ROOT / "objects" / key).exists())
+            execsnap.expand_checkpoint(SimpleNamespace(delta="delta", name="restored"))
+            self.assertEqual(execsnap.read_ref("restored"), meta)
+            self.assertEqual((execsnap.ROOT/"objects"/key/"pages-1.img").read_bytes(), updated)
+            self.assertEqual([p.name for p in execsnap.files_object(meta).iterdir()], ["empty"])

@@ -213,6 +213,13 @@ def checkpoint(args):
         if not (tmp / "inventory.img").is_file() or (tmp / "inventory.img").stat().st_size == 0:
             raise ValueError("CRIU produced no nonempty inventory.img; checkpoint rejected")
         key = digest(tmp)
+        if live and getattr(args, "incremental", False):
+            save_delta(args.name, args.parent, tmp, frozen, {
+                "object": key, "files_object": files_digest(frozen), "pid": args.pid,
+                "files_source": args.original, "branched_from": args.parent,
+                "created_at": time.time()})
+            shutil.rmtree(frozen)
+            return
         target = ROOT / "objects" / key
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.exists():
@@ -250,7 +257,94 @@ def checkpoint_branch(args):
             or not workspace_visible(pid, source, Path(original))):
         raise ValueError("live branch workspace mount could not be verified")
     checkpoint(argparse.Namespace(pid=pid, name=args.name, live_workspace=source,
-                                  original=original, parent=run["snapshot"]))
+                                  original=original, parent=run["snapshot"],
+                                  incremental=getattr(args, "incremental", False)))
+
+
+def delta_parent(name):
+    ref = read_ref(name)
+    images = ROOT / "objects" / ref["object"]
+    files = files_object(ref)
+    if files is None or digest(images) != ref["object"]:
+        raise ValueError("incremental checkpoint requires a verified parent with captured files")
+    return ref, images, files
+
+
+def save_delta(name, parent, images, files, metadata):
+    import zipfile
+    from incremental import write_delta
+    snapshot_path(name)
+    base, old_images, old_files = delta_parent(parent)
+    directory = ROOT / "deltas"
+    directory.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=directory) as staging:
+        archive = Path(staging) / "delta.zip"
+        shared, changed = write_delta(archive, {"images": (old_images, images),
+                                                "files": (old_files, files)})
+        header = {"version": 1, "parent": parent, "parent_images": base["object"],
+                  "parent_files": base["files_object"], "revision": metadata}
+        with zipfile.ZipFile(archive, "a") as out:
+            out.writestr("header", json.dumps(header))
+        os.link(archive, directory / (name + ".zip"))
+    print(f"incremental {name}: reused {shared} bytes, stored {changed} changed bytes")
+
+
+def reconstruct_checkpoint(delta, work):
+    import zipfile
+    from incremental import expand_delta
+    snapshot_path(delta)
+    archive = ROOT / "deltas" / (delta + ".zip")
+    with zipfile.ZipFile(archive) as src:
+        header = json.loads(src.read("header"))
+    base, old_images, old_files = delta_parent(header["parent"])
+    if (header["version"], header["parent_images"], header["parent_files"]) != (
+            1, base["object"], base["files_object"]):
+        raise ValueError("incremental parent mismatch")
+    meta = header["revision"]
+    if meta.get("files_source") != base.get("files_source") or meta.get("branched_from") != header["parent"]:
+        raise ValueError("incremental revision metadata does not match parent")
+    images, files = work / "images", work / "files"
+    images.mkdir()
+    files.mkdir()
+    expand_delta(archive, {"images": (old_images, images), "files": (old_files, files)})
+    if digest(images) != meta["object"] or files_digest(files) != meta["files_object"]:
+        raise ValueError("reconstructed snapshot failed integrity verification")
+    return meta, images, files
+
+
+def expand_checkpoint(args):
+    if snapshot_path(args.name).exists():
+        raise FileExistsError(f"revision already exists: {args.name}")
+    staging = ROOT / "staging"
+    staging.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=staging) as tmp:
+        meta, images, files = reconstruct_checkpoint(args.delta, Path(tmp))
+        store_files_tree(files)
+        target = ROOT / "objects" / meta["object"]
+        if target.exists():
+            if digest(target) != meta["object"]:
+                raise ValueError("stored image object failed verification")
+        else:
+            images.rename(target)
+        publish_ref(args.name, meta)
+    print(f"expanded {args.delta} as {args.name}")
+
+
+def restore_delta(args):
+    if sys.platform != "linux":
+        raise RuntimeError("restore-delta requires Linux")
+    work = work_directory("restore-delta-")
+    print(f"delta restore directory={work}", flush=True)
+    meta, images, files = reconstruct_checkpoint(args.delta, work)
+    original = meta.get("files_source")
+    if not isinstance(original, str):
+        raise ValueError("delta lacks an original application data path")
+    target = Path(original)
+    if (not target.is_absolute() or target.resolve() != target or not target.is_dir()
+            or target == Path(target.anchor) or target == ROOT or target in ROOT.parents
+            or ROOT in target.parents):
+        raise ValueError("invalid workspace mount destination")
+    return restore_images(args.delta, work, images, True, (files, target))
 
 
 def checkpoint_run(args):
@@ -295,16 +389,20 @@ def restore(args):
     shutil.copytree(obj, images)
     if digest(images) != obj.name:
         raise ValueError("restore copy integrity verification failed")
+    return restore_images(args.name, work, images, getattr(args, "sandbox", False),
+                          getattr(args, "binding", None))
+
+
+def restore_images(name, work, images, sandbox, binding):
     restore_command = ["criu", "restore", "-D", str(images), "-W", str(work),
                        "--pidfile", str(work / "pid"), "--shell-job", "--restore-detached"]
-    if getattr(args, "sandbox", False):
+    if sandbox:
         criu_ns = shutil.which("criu-ns")
         if criu_ns is None:
             raise RuntimeError("sandboxed restore requires the CRIU criu-ns wrapper")
         # criu-ns supplies a pseudo-init and remounts /proc, so the restored
         # tree survives after the wrapper exits and can be dumped again.
         restore_command = [criu_ns] + restore_command[1:]
-    binding = getattr(args, "binding", None)
     if binding:
         source, target = binding
         # Only the mount namespace changes here. criu-ns still reports the
@@ -318,7 +416,7 @@ def restore(args):
     command(*restore_command)
     pid_file = work / "pid"
     pid = int(pid_file.read_text().strip()) if pid_file.is_file() else None
-    print(f"restored {args.name}; diagnostics={work}")
+    print(f"restored {name}; diagnostics={work}")
     return pid
 
 
@@ -783,7 +881,10 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     p = sub.add_parser("checkpoint"); p.add_argument("pid", type=int); p.add_argument("name"); p.add_argument("--files", help="directory to capture separately"); p.set_defaults(fn=checkpoint)
     p = sub.add_parser("checkpoint-run"); p.add_argument("run"); p.add_argument("name"); p.add_argument("--files", help="directory to capture separately"); p.set_defaults(fn=checkpoint_run)
-    p = sub.add_parser("checkpoint-branch"); p.add_argument("run"); p.add_argument("name"); p.set_defaults(fn=checkpoint_branch)
+    p = sub.add_parser("checkpoint-branch"); p.add_argument("run"); p.add_argument("name"); p.add_argument("--incremental", action="store_true"); p.set_defaults(fn=checkpoint_branch)
+    p = sub.add_parser("expand-checkpoint"); p.add_argument("delta"); p.add_argument("name"); p.set_defaults(fn=expand_checkpoint)
+    p = sub.add_parser("restore-delta", help="restore a delta with a private copy of its captured files")
+    p.add_argument("delta"); p.set_defaults(fn=restore_delta)
     p = sub.add_parser("restore"); p.add_argument("name"); p.add_argument("--sandbox", action="store_true", help="restore into a new PID and mount namespace"); p.set_defaults(fn=restore)
     p = sub.add_parser("branch"); p.add_argument("source"); p.add_argument("name"); p.set_defaults(fn=branch)
     p = sub.add_parser("branch-run"); p.add_argument("source"); p.add_argument("name"); p.add_argument("--workspace", help="mount a prepared workspace before restore"); p.set_defaults(fn=branch_run)
