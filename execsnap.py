@@ -14,6 +14,8 @@ import sys
 import tempfile
 import time
 
+from private_copy import PrivateCopier
+
 ROOT = Path(os.environ.get("EXECSNAP_STORE", ".execsnap")).resolve()
 SIGSTOP = getattr(signal, "SIGSTOP", 19)
 SIGCONT = getattr(signal, "SIGCONT", 18)
@@ -270,100 +272,157 @@ def delta_parent(name):
     return ref, images, files
 
 
-def check_delta(name):
-    import zipfile
-    import zlib
+def delta_path(name):
     snapshot_path(name)
-    archive = ROOT / "deltas" / (name + ".zip")
-    if archive.is_symlink() or not archive.is_file():
-        raise ValueError(f"expected a regular delta archive: {archive}")
-    try:
-        with tempfile.TemporaryDirectory(prefix="execsnap-verify-") as temporary:
-            meta, _, _ = reconstruct_checkpoint(name, Path(temporary))
-    except (zipfile.BadZipFile, KeyError, IndexError, TypeError, AttributeError,
-            OverflowError, EOFError, zlib.error, RuntimeError) as exc:
-        raise ValueError(f"invalid delta archive {name}: {exc}") from exc
+    return ROOT / "deltas" / (name + ".zip")
+
+
+def check_delta(name):
+    archive = delta_path(name)
+    details = {}
+    with tempfile.TemporaryDirectory(prefix="execsnap-verify-") as temporary:
+        meta, _, _ = reconstruct_archive(archive, Path(temporary), timings=details)
     return {"parent": meta["branched_from"], "object": meta["object"],
-            "files_object": meta["files_object"], "archive_bytes": archive.stat().st_size}
+            "files_object": meta["files_object"], "archive_bytes": archive.stat().st_size,
+            "archive_layout": details["archive_layout"]}
 
 
 def verify_delta(args):
     print(json.dumps(check_delta(args.delta), indent=2))
 
 
-def save_delta(name, parent, images, files, metadata):
-    import zipfile
+def write_checkpoint_archive(archive, parent, images, files, metadata):
     from incremental import write_delta
-    snapshot_path(name)
     base, old_images, old_files = delta_parent(parent)
-    directory = ROOT / "deltas"
-    directory.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=directory) as staging:
+    header = {"parent": parent, "parent_images": base["object"],
+              "parent_files": base["files_object"], "revision": metadata}
+    return write_delta(archive, {"images": (old_images, images), "files": (old_files, files)}, header)
+
+
+def save_delta(name, parent, images, files, metadata):
+    target = delta_path(name)
+    target.parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as staging:
         archive = Path(staging) / "delta.zip"
-        shared, changed = write_delta(archive, {"images": (old_images, images),
-                                                "files": (old_files, files)})
-        header = {"version": 1, "parent": parent, "parent_images": base["object"],
-                  "parent_files": base["files_object"], "revision": metadata}
-        with zipfile.ZipFile(archive, "a") as out:
-            out.writestr("header", json.dumps(header))
-        os.link(archive, directory / (name + ".zip"))
+        shared, changed = write_checkpoint_archive(archive, parent, images, files, metadata)
+        os.link(archive, target)
     print(f"incremental {name}: reused {shared} bytes, stored {changed} changed bytes")
 
 
 def reconstruct_checkpoint(delta, work, *, timings=None):
+    return reconstruct_archive(delta_path(delta), work, timings=timings)
+
+
+def reconstruct_archive(archive, work, *, timings=None):
     import zipfile
-    from incremental import expand_delta
-    snapshot_path(delta)
-    archive = ROOT / "deltas" / (delta + ".zip")
+    import zlib
+    from incremental import ARCHIVE_VERSION, expand_delta
     if archive.is_symlink() or not archive.is_file():
         raise ValueError(f"expected a regular delta archive: {archive}")
     start = time.perf_counter_ns()
-    with zipfile.ZipFile(archive) as src:
-        header = json.loads(src.read("header"))
-    base, old_images, old_files = delta_parent(header["parent"])
-    if (header["version"], header["parent_images"], header["parent_files"]) != (
-            1, base["object"], base["files_object"]):
-        raise ValueError("incremental parent mismatch")
-    meta = header["revision"]
-    if meta.get("files_source") != base.get("files_source") or meta.get("branched_from") != header["parent"]:
-        raise ValueError("incremental revision metadata does not match parent")
-    parent_done = time.perf_counter_ns()
     images, files = work / "images", work / "files"
-    images.mkdir()
-    files.mkdir()
-    expand_delta(archive, {"images": (old_images, images), "files": (old_files, files)})
-    expand_done = time.perf_counter_ns()
-    if digest(images) != meta["object"] or files_digest(files) != meta["files_object"]:
-        raise ValueError("reconstructed snapshot failed integrity verification")
+    try:
+        with zipfile.ZipFile(archive) as src:
+            header = json.loads(src.read("header"))
+            version = header["version"]
+            if type(version) is not int or version not in (1, ARCHIVE_VERSION):
+                raise ValueError(f"unsupported delta version: {version}")
+            base, old_images, old_files = delta_parent(header["parent"])
+            if (header["parent_images"], header["parent_files"]) != (base["object"], base["files_object"]):
+                raise ValueError("incremental parent mismatch")
+            meta = header["revision"]
+            if meta.get("files_source") != base.get("files_source") or meta.get("branched_from") != header["parent"]:
+                raise ValueError("incremental revision metadata does not match parent")
+            parent_done = time.perf_counter_ns()
+            images.mkdir()
+            files.mkdir()
+            copy_counts = expand_delta(src, version, {"images": (old_images, images), "files": (old_files, files)})
+            members = src.infolist()
+        expand_done = time.perf_counter_ns()
+        if digest(images) != meta["object"] or files_digest(files) != meta["files_object"]:
+            raise ValueError("reconstructed snapshot failed integrity verification")
+    except (zipfile.BadZipFile, KeyError, IndexError, TypeError, AttributeError,
+            OverflowError, EOFError, zlib.error, RuntimeError) as exc:
+        raise ValueError(f"invalid delta archive {archive.name}: {exc}") from exc
     if timings is not None:
         finished = time.perf_counter_ns()
+        payload = [member for member in members if member.filename not in ("header", "manifest")]
         timings.update(parent_verify_ms=(parent_done-start)/1e6,
                        reconstruct_ms=(expand_done-parent_done)/1e6,
                        child_verify_ms=(finished-expand_done)/1e6,
-                       total_ms=(finished-start)/1e6)
+                       total_ms=(finished-start)/1e6, parent_file_copies=copy_counts,
+                       revision={"parent_images": base["object"], "parent_files": base["files_object"],
+                                 "object": meta["object"], "files_object": meta["files_object"]},
+                       archive_layout={"version": version, "payload_members": len(payload),
+                                       "changed_bytes": sum(member.file_size for member in payload)})
     return meta, images, files
+
+
+def repack_delta(args):
+    source = delta_path(args.delta)
+    target = delta_path(args.name)
+    if target.exists() or target.is_symlink():
+        raise FileExistsError(f"delta already exists: {args.name}")
+    with tempfile.TemporaryDirectory(prefix="repack-", dir=source.parent) as staging:
+        archive = Path(staging) / "packed.zip"
+        with tempfile.TemporaryDirectory(dir=staging) as original_tree:
+            meta, images, files = reconstruct_archive(source, Path(original_tree))
+            write_checkpoint_archive(archive, meta["branched_from"], images, files, meta)
+        # Use the restore reader to check the staged archive before publication.
+        with tempfile.TemporaryDirectory(dir=staging) as packed_tree:
+            checked, _, _ = reconstruct_archive(archive, Path(packed_tree))
+            if checked != meta:
+                raise ValueError("repacked delta has different revision metadata")
+        os.link(archive, target)
+    print(f"repacked {args.delta} as {args.name} (verified {meta['object']})")
+
+
+def measure_reconstruction(name, report):
+    sample = {}
+    with tempfile.TemporaryDirectory(dir=ROOT, prefix="bench-") as scratch:
+        meta, images, files = reconstruct_checkpoint(name, Path(scratch), timings=sample)
+        revision = sample.pop("revision")
+        layout = sample.pop("archive_layout")
+        if not report["samples"]:
+            payload = sum(p.stat().st_size for tree in (images, files)
+                          for p in tree.rglob("*") if p.is_file())
+            report.update(parent=meta["branched_from"], reconstructed_bytes=payload, archive_layout=layout)
+    report["samples"].append(sample)
+    return revision
 
 
 def benchmark_delta(args):
     import statistics
     if args.runs < 1:
         raise ValueError("--runs must be at least 1")
-    snapshot_path(args.delta)
-    samples = []
-    for _ in range(args.runs):
-        sample = {}
-        # Use the store's filesystem, like a real restore. Exclude cleanup.
-        with tempfile.TemporaryDirectory(dir=ROOT, prefix="bench-") as scratch:
-            meta, images, files = reconstruct_checkpoint(args.delta, Path(scratch), timings=sample)
-            if not samples:
-                payload = sum(p.stat().st_size for tree in (images, files)
-                              for p in tree.rglob("*") if p.is_file())
-        samples.append(sample)
-    print(json.dumps({"delta": args.delta, "parent": meta["branched_from"],
-                      "runs": args.runs, "reconstructed_bytes": payload,
-                      "archive_bytes": (ROOT / "deltas" / (args.delta + ".zip")).stat().st_size,
-                      "samples": samples,
-                      "median_total_ms": statistics.median(s["total_ms"] for s in samples)},
+    names = [args.delta]
+    compare = getattr(args, "compare", None)
+    if compare is not None:
+        if compare == args.delta:
+            raise ValueError("--compare requires two different archive names")
+        names.append(compare)
+    reports = {name: {"delta": name, "runs": args.runs, "archive_bytes": delta_path(name).stat().st_size,
+                      "samples": []} for name in names}
+    identity = None
+    for index in range(args.runs):
+        # Alternate which archive runs first. Each measurement gets a fresh directory.
+        for name in (names if index % 2 == 0 else reversed(names)):
+            revision = measure_reconstruction(name, reports[name])
+            if identity is not None and identity != revision:
+                raise ValueError("benchmark archives must have the same parent and child hashes")
+            identity = revision
+    for report in reports.values():
+        report["median_total_ms"] = statistics.median(s["total_ms"] for s in report["samples"])
+        report["median_reconstruct_ms"] = statistics.median(s["reconstruct_ms"] for s in report["samples"])
+    baseline = reports[args.delta]
+    if compare is None:
+        print(json.dumps(baseline, indent=2))
+        return
+    candidate = reports[compare]
+    paired_savings = [a["reconstruct_ms"] - b["reconstruct_ms"]
+                      for a, b in zip(baseline["samples"], candidate["samples"])]
+    print(json.dumps({"revision": identity, "baseline": baseline, "candidate": candidate,
+                      "median_paired_reconstruct_saving_ms": statistics.median(paired_savings)},
                      indent=2))
 
 
@@ -450,7 +509,7 @@ def restore(args):
         files_object(read_ref(args.name))
     work = work_directory("restore-")
     images = work / "images"
-    shutil.copytree(obj, images)
+    shutil.copytree(obj, images, copy_function=PrivateCopier().copy_file)
     if digest(images) != obj.name:
         raise ValueError("restore copy integrity verification failed")
     return restore_images(args.name, work, images, getattr(args, "sandbox", False),
@@ -914,12 +973,16 @@ def workspace(args):
     # Reserve the name exclusively. Never overwrite another workspace.
     target.mkdir()
     try:
-        shutil.copytree(folder, target / "data")
+        copier = PrivateCopier()
+        shutil.copytree(folder, target / "data", copy_function=copier.copy_file)
+        storage = "full-copy"
+        if copier.reflinked:
+            storage = "mixed" if copier.copied else "reflink"
         (target / "workspace.json").write_text(json.dumps({
             "name": args.name, "source": args.source,
             "files_object": data["files_object"],
             "original_path": data.get("files_source"),
-            "created_at": time.time(), "storage": "full-copy",
+            "created_at": time.time(), "storage": storage, **copier.counts(),
             "runtime_attached": False
         }, indent=2) + "\n")
     except Exception:
@@ -955,8 +1018,12 @@ def main():
     p = sub.add_parser("checkpoint-branch"); p.add_argument("run"); p.add_argument("name"); p.add_argument("--incremental", action="store_true"); p.set_defaults(fn=checkpoint_branch)
     p = sub.add_parser("expand-checkpoint"); p.add_argument("delta"); p.add_argument("name"); p.set_defaults(fn=expand_checkpoint)
     p = sub.add_parser("verify-delta", help="reconstruct and verify one incremental archive"); p.add_argument("delta"); p.set_defaults(fn=verify_delta)
+    p = sub.add_parser("repack-delta", help="write a verified packed copy under a new name")
+    p.add_argument("delta"); p.add_argument("name"); p.set_defaults(fn=repack_delta)
     p = sub.add_parser("benchmark-delta", help="time verified reconstruction on the store filesystem")
-    p.add_argument("delta"); p.add_argument("--runs", type=int, default=3); p.set_defaults(fn=benchmark_delta)
+    p.add_argument("delta"); p.add_argument("--runs", type=int, default=3)
+    p.add_argument("--compare", metavar="DELTA", help="alternate with another encoding of the same revision")
+    p.set_defaults(fn=benchmark_delta)
     p = sub.add_parser("restore-delta", help="restore a delta with a private copy of its captured files")
     p.add_argument("delta"); p.add_argument("--trace", action="store_true",
         help="save paired restore timings in the operation directory"); p.set_defaults(fn=restore_delta)
