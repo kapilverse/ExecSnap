@@ -14,6 +14,8 @@ import tempfile
 import time
 
 ROOT = Path(os.environ.get("EXECSNAP_STORE", ".execsnap")).resolve()
+SIGSTOP = getattr(signal, "SIGSTOP", 19)
+SIGCONT = getattr(signal, "SIGCONT", 18)
 
 
 def command(*args):
@@ -310,6 +312,7 @@ def status(args):
             entries.append({"name": path.stem, "pid": pid,
                             "state": "running" if process_alive(pid) else "stopped",
                             "snapshot": data.get("snapshot"),
+                            "workspace": data.get("workspace"),
                             "isolated": data.get("isolated"),
                             "isolation_mode": data.get("isolation_mode", "unknown")})
         except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -325,6 +328,55 @@ def stop_run(args):
         return
     os.kill(pid, signal.SIGTERM)
     print(f"stopped {args.name} pid={pid}")
+
+
+def attach_workspace(args):
+    if sys.platform != "linux":
+        raise RuntimeError("workspace attachment requires Linux")
+    if shutil.which("nsenter") is None or shutil.which("mount") is None:
+        raise RuntimeError("workspace attachment requires nsenter and mount")
+    run_path, run_data = run_metadata(args.run)
+    pid = run_data.get("workload_pid", run_data.get("pid"))
+    if not process_alive(pid):
+        raise RuntimeError(f"run is not alive: {args.run}")
+    workspace_dir = ROOT / "workspaces" / args.workspace
+    metadata_path = workspace_dir / "workspace.json"
+    data_dir = workspace_dir / "data"
+    if not metadata_path.is_file() or not data_dir.is_dir():
+        raise FileNotFoundError(f"workspace not found: {args.workspace}")
+    workspace_data = json.loads(metadata_path.read_text())
+    snapshot_name = run_data.get("snapshot")
+    if not isinstance(snapshot_name, str):
+        raise ValueError("run was not restored from a snapshot")
+    snapshot_data = read_ref(snapshot_name)
+    if snapshot_data.get("files_object") != workspace_data.get("files_object"):
+        raise ValueError("workspace and runtime snapshot have different filesystem objects")
+    original = workspace_data.get("original_path")
+    if not isinstance(original, str):
+        raise ValueError("workspace snapshot has no original application-data path")
+    mount_target = Path(original)
+    if not mount_target.is_absolute() or mount_target == Path("/") or not mount_target.is_dir():
+        raise ValueError("workspace mount target must be an existing absolute directory other than /")
+    os.kill(pid, SIGSTOP)
+    attached = False
+    try:
+        command("nsenter", "-t", str(pid), "-m", "--", "mount", "--bind",
+                str(data_dir.resolve()), str(mount_target))
+        command("nsenter", "-t", str(pid), "-m", "--", "mountpoint", "-q",
+                str(mount_target))
+        attached = True
+    finally:
+        os.kill(pid, SIGCONT)
+    if not attached:
+        raise RuntimeError("workspace mount did not complete")
+    run_data["workspace"] = args.workspace
+    run_data["workspace_path"] = str(data_dir.resolve())
+    run_data["workspace_target"] = str(mount_target)
+    run_path.write_text(json.dumps(run_data, indent=2) + "\n")
+    workspace_data["runtime_attached"] = True
+    workspace_data["attached_run"] = args.run
+    metadata_path.write_text(json.dumps(workspace_data, indent=2) + "\n")
+    print(f"attached workspace {args.workspace} to {args.run} at {mount_target}")
 
 
 def doctor(args):
@@ -519,6 +571,34 @@ def audit_store():
             "filesystem_objects": files, "unreferenced_filesystem_objects": sorted(set(files) - file_refs), "errors": errors}
 
 
+def workspace(args):
+    """Materialize private application data; does not remap a restored process."""
+    snapshot_path(args.name)  # Validate before using the name as a path.
+    data = read_ref(args.source)
+    folder = files_object(data)
+    if folder is None:
+        raise ValueError("snapshot has no captured files; checkpoint with --files first")
+    parent = ROOT / "workspaces"
+    parent.mkdir(parents=True, exist_ok=True)
+    target = parent / args.name
+    # Reserve the name exclusively. Never overwrite another workspace.
+    target.mkdir()
+    try:
+        shutil.copytree(folder, target / "data")
+        (target / "workspace.json").write_text(json.dumps({
+            "name": args.name, "source": args.source,
+            "files_object": data["files_object"],
+            "original_path": data.get("files_source"),
+            "created_at": time.time(), "storage": "full-copy",
+            "runtime_attached": False
+        }, indent=2) + "\n")
+    except Exception:
+        # Only this invocation's newly reserved directory is removed.
+        shutil.rmtree(target)
+        raise
+    print(f"workspace {args.name}: {target / 'data'} (not attached to a runtime)")
+
+
 def checkout(args):
     folder = files_object(read_ref(args.name))
     if folder is None:
@@ -555,6 +635,8 @@ def main():
     p = sub.add_parser("inspect"); p.add_argument("name"); p.set_defaults(fn=inspect_snapshot)
     p = sub.add_parser("fsck"); p.set_defaults(fn=fsck)
     p = sub.add_parser("checkout"); p.add_argument("name"); p.add_argument("destination"); p.set_defaults(fn=checkout)
+    p = sub.add_parser("workspace"); p.add_argument("source"); p.add_argument("name"); p.set_defaults(fn=workspace)
+    p = sub.add_parser("attach-workspace"); p.add_argument("run"); p.add_argument("workspace"); p.set_defaults(fn=attach_workspace)
     args = parser.parse_args()
     try:
         args.fn(args)
