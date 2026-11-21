@@ -4,11 +4,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from http.server import ThreadingHTTPServer
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import execsnap_service
 
@@ -33,7 +34,7 @@ class ServiceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             database = Path(temporary) / "control.db"
             store = execsnap_service.OperationStore(database)
-            operation_id = store.create("verify", {"kind": "verify", "snapshot": "base"})
+            operation_id, _ = store.create("verify", {"kind": "verify", "snapshot": "base"})
             store.transition(operation_id, "running")
             reopened = execsnap_service.OperationStore(database)
             item = reopened.get(operation_id)
@@ -43,12 +44,44 @@ class ServiceTests(unittest.TestCase):
     def test_operation_ledger_records_successful_result(self):
         with tempfile.TemporaryDirectory() as temporary:
             store = execsnap_service.OperationStore(Path(temporary) / "control.db")
-            operation_id = store.create("fsck", {"kind": "fsck"})
+            operation_id, _ = store.create("fsck", {"kind": "fsck"})
             store.transition(operation_id, "running")
             store.transition(operation_id, "succeeded", result={"ok": True})
             item = store.get(operation_id)
             self.assertEqual(item["state"], "succeeded")
             self.assertEqual(item["result"], {"ok": True})
+
+    def test_idempotency_key_reuses_only_the_same_operation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = execsnap_service.OperationStore(Path(temporary) / "control.db")
+            first, created = store.create("fsck", {"kind": "fsck"}, idempotency_key="request-1")
+            repeated, reused = store.create("fsck", {"kind": "fsck"}, idempotency_key="request-1")
+            self.assertTrue(created)
+            self.assertFalse(reused)
+            self.assertEqual(first, repeated)
+            with self.assertRaisesRegex(ValueError, "different"):
+                store.create("verify", {"kind": "verify", "snapshot": "base"}, idempotency_key="request-1")
+
+    def test_concurrent_retries_create_only_one_durable_operation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = execsnap_service.OperationStore(Path(temporary) / "control.db")
+            def submit():
+                return store.create("fsck", {"kind": "fsck"}, idempotency_key="same-client-retry")
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(lambda _: submit(), range(16)))
+            self.assertEqual(len({item[0] for item in results}), 1)
+            self.assertEqual(sum(created for _, created in results), 1)
+
+    def test_worker_persists_engine_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = execsnap_service.OperationStore(Path(temporary) / "control.db")
+            operation_id, _ = store.create("verify", {"kind": "verify", "snapshot": "missing"})
+            with patch.object(execsnap_service.execsnap, "verify", side_effect=RuntimeError("CRIU unavailable")):
+                with self.assertLogs(level="ERROR"):
+                    execsnap_service.run_operation(store, operation_id, {"kind": "verify", "snapshot": "missing"})
+            item = store.get(operation_id)
+            self.assertEqual(item["state"], "failed")
+            self.assertIn("CRIU unavailable", item["error"])
 
     def test_token_requires_private_file_and_minimum_length(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -68,7 +101,7 @@ class ServiceTests(unittest.TestCase):
     def test_worker_runs_queued_operation_once(self):
         with tempfile.TemporaryDirectory() as temporary:
             store = execsnap_service.OperationStore(Path(temporary) / "control.db")
-            operation_id = store.create("fsck", {"kind": "fsck"})
+            operation_id, _ = store.create("fsck", {"kind": "fsck"})
             with patch.object(execsnap_service, "run_operation") as run:
                 worker = execsnap_service.OperationWorker(store)
                 worker.queue.join()
@@ -101,7 +134,7 @@ class ServiceTests(unittest.TestCase):
     def test_terminal_retention_is_dry_run_until_explicitly_applied(self):
         with tempfile.TemporaryDirectory() as temporary:
             store = execsnap_service.OperationStore(Path(temporary) / "control.db")
-            operation_id = store.create("fsck", {"kind": "fsck"})
+            operation_id, _ = store.create("fsck", {"kind": "fsck"})
             store.transition(operation_id, "running")
             store.transition(operation_id, "succeeded", result={"ok": True})
             candidates = store.prune_terminal(float("inf"), apply=False)
@@ -118,7 +151,13 @@ class ServiceTests(unittest.TestCase):
     def test_http_api_requires_token_and_completes_durable_operation(self):
         with tempfile.TemporaryDirectory() as temporary:
             url, operations = self.start_api(temporary)
-            self.assertEqual(json.loads(urlopen(url + "/healthz").read())["status"], "ok")
+            try:
+                health = json.loads(urlopen(url + "/healthz").read())
+            except URLError as exc:
+                if getattr(exc.reason, "winerror", None) == 10013 or getattr(exc.reason, "errno", None) == 13:
+                    self.skipTest("execution sandbox blocks loopback HTTP connections")
+                raise
+            self.assertEqual(health["status"], "ok")
             request = Request(url + "/v1/operations", data=b'{"kind":"fsck"}', method="POST",
                               headers={"Content-Type": "application/json"})
             with self.assertRaises(HTTPError) as rejected:

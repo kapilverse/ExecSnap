@@ -1,0 +1,42 @@
+# Replace example.com and the certificate paths before enabling this file.
+# This is the only externally reachable layer; ExecSnap itself stays loopback.
+
+limit_req_zone $binary_remote_addr zone=execsnap_api:10m rate=10r/s;
+limit_conn_zone $binary_remote_addr zone=execsnap_conn:10m;
+
+server {
+    listen 443 ssl http2;
+    server_name execsnap.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/execsnap.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/execsnap.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_timeout 1d;
+    ssl_session_cache shared:ExecSnapTLS:10m;
+
+    # Enable these after issuing client certificates to restrict the API to
+    # known operators in addition to its bearer-token authentication.
+    # ssl_client_certificate /etc/nginx/execsnap-client-ca.pem;
+    # ssl_verify_client on;
+
+    client_max_body_size 64k;
+    limit_conn execsnap_conn 20;
+    limit_req zone=execsnap_api burst=20 nodelay;
+
+    location = /healthz {
+        # Intended for an internal load balancer only.
+        proxy_pass http://127.0.0.1:8787;
+        proxy_set_header Host $host;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 65s;
+        proxy_send_timeout 65s;
+    }
+}

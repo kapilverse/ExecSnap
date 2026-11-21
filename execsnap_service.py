@@ -59,8 +59,13 @@ class OperationStore:
                 id TEXT PRIMARY KEY, kind TEXT NOT NULL, request_json TEXT NOT NULL,
                 state TEXT NOT NULL CHECK(state IN ('queued','running','succeeded','failed')),
                 created_at REAL NOT NULL, started_at REAL, finished_at REAL,
-                result_json TEXT, error TEXT
+                result_json TEXT, error TEXT, idempotency_key TEXT
             )""")
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(operations)")}
+            if "idempotency_key" not in columns:
+                connection.execute("ALTER TABLE operations ADD COLUMN idempotency_key TEXT")
+            connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS operations_idempotency_key "
+                               "ON operations(idempotency_key) WHERE idempotency_key IS NOT NULL")
             # A restarted daemon never resumes a possibly half-completed CRIU action.
             connection.execute("UPDATE operations SET state='failed', finished_at=?, error=? WHERE state='running'",
                                (time.time(), "service restarted while operation was running"))
@@ -68,12 +73,20 @@ class OperationStore:
     def _connect(self):
         return sqlite3.connect(self.database, timeout=30, isolation_level=None)
 
-    def create(self, kind, request):
+    def create(self, kind, request, *, idempotency_key=None):
         operation_id, now = str(uuid.uuid4()), time.time()
+        encoded = json.dumps(request, sort_keys=True)
         with self._lock, self._connect() as connection:
-            connection.execute("INSERT INTO operations(id,kind,request_json,state,created_at) VALUES(?,?,?,?,?)",
-                               (operation_id, kind, json.dumps(request, sort_keys=True), "queued", now))
-        return operation_id
+            try:
+                connection.execute("INSERT INTO operations(id,kind,request_json,state,created_at,idempotency_key) VALUES(?,?,?,?,?,?)",
+                                   (operation_id, kind, encoded, "queued", now, idempotency_key))
+            except sqlite3.IntegrityError:
+                row = connection.execute("SELECT id,kind,request_json FROM operations WHERE idempotency_key=?",
+                                         (idempotency_key,)).fetchone()
+                if row is None or row[1] != kind or row[2] != encoded:
+                    raise ValueError("Idempotency-Key was already used for a different operation")
+                return row[0], False
+        return operation_id, True
 
     def transition(self, operation_id, state, *, result=None, error=None):
         now = time.time()
@@ -272,9 +285,14 @@ def make_handler(settings, operations, worker, token):
                 request = self._body()
                 validate_request(request)
                 kind = request["kind"]
-                operation_id = operations.create(kind, request)
-                worker.submit(operation_id)
-                self._send(HTTPStatus.ACCEPTED, {"id": operation_id, "state": "queued"})
+                key = self.headers.get("Idempotency-Key")
+                if key is not None and (not 1 <= len(key) <= 128 or not key.replace("-", "").replace("_", "").isalnum()):
+                    raise ValueError("Idempotency-Key must contain 1-128 letters, digits, hyphens, or underscores")
+                operation_id, created = operations.create(kind, request, idempotency_key=key)
+                if created:
+                    worker.submit(operation_id)
+                item = operations.get(operation_id)
+                self._send(HTTPStatus.ACCEPTED, {"id": operation_id, "state": item["state"], "deduplicated": not created})
             except (ValueError, json.JSONDecodeError) as exc:
                 self._send(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 

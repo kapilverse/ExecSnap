@@ -12,6 +12,11 @@ Every accepted operation receives a durable ID and is serialized through the
 single worker. Poll `GET /v1/operations/<id>` for its result. Checkpoint and
 restore naturally remain workload- and kernel-dependent because CRIU is.
 
+For any mutating request, send an `Idempotency-Key` header (1-128 letters,
+digits, `_`, or `-`). Repeating the same key and request returns the original
+operation instead of submitting another checkpoint, restore, branch, or stop.
+Reusing a key for different request data is rejected.
+
 Use the `prune_operations` API operation to manage the SQLite control-plane
 ledger. It is a dry run unless `"apply": true` is supplied and removes only
 old succeeded/failed operation records; it never deletes snapshots, objects,
@@ -70,6 +75,15 @@ The separately triggered `Privileged CRIU integration` workflow runs those
 tests only on a disposable self-hosted runner carrying the `execsnap-criu`
 label. See [deploy/OPERATIONS.md](deploy/OPERATIONS.md) for host setup,
 security boundaries, backup/restore, and incident response.
+
+The service must remain loopback-only. Use the provided
+[`deploy/nginx-execsnap.conf.example`](deploy/nginx-execsnap.conf.example) to
+terminate TLS, limit abusive traffic, and optionally require client
+certificates before requests reach the bearer-token API.
+
+For the final deployment gate on the actual Linux CRIU host, run
+[`deploy/validate_host.sh`](deploy/validate_host.sh), followed by its `--full`
+mode before admitting workloads.
 
 ## Installation and releases
 

@@ -1,2 +1,10 @@
-.execsnap/
+# Python build and test output
 __pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+
+# Local ExecSnap runtime data and diagnostics
+.execsnap/
+*.log

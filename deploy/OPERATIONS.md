@@ -9,6 +9,12 @@ network allow-listing and authentication. Keep `/etc/execsnap/api.token` root
 owned with mode `0600`; rotate it by replacing the file and restarting the
 service.
 
+Use `deploy/nginx-execsnap.conf.example` as the reverse-proxy starting point.
+It terminates TLS, caps requests to 10 per second per source with a bounded
+burst, caps concurrent connections, and forwards only to `127.0.0.1:8787`.
+Replace its example hostname/certificate paths. For production operator access,
+enable the provided mTLS directives and restrict the firewall to the proxy.
+
 ## Install
 
 1. Install a supported Python and CRIU, then confirm `sudo criu --version`.
@@ -22,6 +28,19 @@ service.
 5. Run `curl http://127.0.0.1:8787/healthz`, then call authenticated `/readyz`.
 6. Before admitting an application, run `sudo python3 tests/linux_smoke.py` on
    this exact host and retain its printed diagnostics path.
+
+## Release acceptance gate
+
+Run the automated acceptance script after each deployment or CRIU/kernel
+upgrade. It checks root execution, CRIU, service state, token permissions,
+service health/readiness/metrics, Nginx syntax when installed, and `fsck`.
+`--full` also runs the real checkpoint/restore and independent-workspace
+integration suites; allow it several minutes on a dedicated host.
+
+```bash
+sudo /opt/execsnap/deploy/validate_host.sh
+sudo /opt/execsnap/deploy/validate_host.sh --full
+```
 
 ## Routine checks
 
