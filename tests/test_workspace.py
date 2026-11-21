@@ -49,13 +49,15 @@ class WorkspaceTests(unittest.TestCase):
                 runs = execsnap.ROOT / "runs"
                 runs.mkdir()
                 (runs / "branch.json").write_text(json.dumps({
-                    "workload_pid": 4321, "snapshot": "base"
+                    "workload_pid": 4321, "snapshot": "base",
+                    "isolation_mode": "criu-ns-pid-mount"
                 }))
-                with patch.object(execsnap.sys, "platform", "linux"), patch.object(execsnap.shutil, "which", return_value="found"), patch.object(execsnap, "process_alive", return_value=True), patch.object(execsnap, "command") as command, patch.object(execsnap.os, "kill") as kill:
+                with patch.object(execsnap.sys, "platform", "linux"), patch.object(execsnap.shutil, "which", return_value="found"), patch.object(execsnap, "process_alive", return_value=True), patch.object(execsnap, "command") as command, patch.object(execsnap.os, "kill") as kill, patch.object(execsnap.os, "readlink", side_effect=["branch-ns", "host-ns"]), patch.object(execsnap, "workspace_visible", side_effect=[False, True]):
                     execsnap.attach_workspace(SimpleNamespace(run="branch", workspace="work"))
                 self.assertEqual(kill.call_args_list[0].args, (4321, execsnap.SIGSTOP))
                 self.assertEqual(kill.call_args_list[-1].args, (4321, execsnap.SIGCONT))
-                self.assertEqual(command.call_count, 2)
+                self.assertEqual(command.call_args_list[0].args[-2:], ("--make-rprivate", "/"))
+                self.assertIn("--bind", command.call_args_list[1].args)
                 run = json.loads((runs / "branch.json").read_text())
                 self.assertEqual(run["workspace"], "work")
                 metadata = json.loads((execsnap.ROOT / "workspaces/work/workspace.json").read_text())
