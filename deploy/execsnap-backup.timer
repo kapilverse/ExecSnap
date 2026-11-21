@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily ExecSnap offline backup
+
+[Timer]
+OnCalendar=*-*-* 02:15:00 UTC
+Persistent=true
+RandomizedDelaySec=10m
+Unit=execsnap-backup.service
+
+[Install]
+WantedBy=timers.target
