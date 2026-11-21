@@ -1,0 +1,41 @@
+# Execsnap prototype
+
+Use `python3 execsnap.py inspect base` to view verified snapshot metadata, file hashes, and byte counts. Use `python3 execsnap.py fsck` to audit all stored objects and references. The audit reports malformed references, missing objects, corruption, and unreferenced objects without deleting anything. Integrity errors produce a nonzero exit status. Run the audit while the store is idle; it is not a transactional view of concurrent writers.
+
+Run `sudo python3 execsnap.py doctor` on Linux before checkpointing. It checks CRIU availability and kernel prerequisites. A passing check does not guarantee that a particular workload is supported.
+
+Dump and restore diagnostics are retained in `.execsnap/operations/`. Restore uses a private full copy of the stored images, protecting the original from backend writes. This costs additional disk space and copy time; it is not copy-on-write branching. The restored PID is recorded in the operation directory's `pid` file. Operation directories are retained for diagnosis and require manual cleanup after their restored processes have stopped.
+
+Content addressed CRIU checkpoints for Linux processes. This is an early prototype: branching creates another reference to the same frozen state; it does not duplicate a running process. `diff` reports added, removed, and changed CRIU image files and total byte counts. It does not interpret application variables or memory pages.
+
+References are published as complete files using an atomic hard link, and duplicate names fail without overwriting existing references. The store must be on one filesystem with hard-link support. This protects readers from partial JSON publication; full power-loss durability is not guaranteed. Branching validates the source snapshot and records its parent name. Failed dumps publish no reference; diagnostic operation directories are retained.
+
+Requires Linux, Python 3.9+, CRIU, and sufficient permissions for CRIU dump and restore. Run in a disposable VM first. Snapshot references and images live under `.execsnap/` (or `EXECSNAP_STORE`).
+
+To include an application data directory, use `checkpoint PID base --files /absolute/path/to/data`. Its files are captured into a separate content-addressed object; `diff` includes file changes and `fsck` validates the object. `checkout base /new/empty/path` materializes it at a new path and refuses to overwrite an existing directory. Point the restored workload at that path through your own configuration. CRIU restore does not automatically remap absolute file paths, and copying a directory while a process writes to it does not guarantee a consistent filesystem snapshot. Quiesce writes before capture. This is a full copy, not copy-on-write.
+
+New filesystem objects use a versioned `v2-` hash that includes empty directories and Unix permission bits as well as file paths and contents. Existing filesystem objects with 64-character hashes remain readable. `diff` lists file changes; it does not list empty-directory or permission-only changes, though those changes affect object identity and `fsck` verification.
+
+```bash
+python3 execsnap.py run demo -- python3 -m http.server 8765
+python3 execsnap.py checkpoint <pid-from-run> base
+python3 execsnap.py list
+python3 execsnap.py branch base experiment
+python3 execsnap.py diff base experiment
+python3 execsnap.py verify base
+python3 execsnap.py restore experiment
+```
+
+Run store tests with `python3 -m unittest discover -s tests`. Restore checks snapshot integrity before invoking CRIU.
+
+Checkpoint publication requires a nonempty CRIU inventory image. Existing objects are checked before reuse, and restore verifies its private copy before invoking CRIU. Image symlinks and special files are rejected during hashing. These checks establish byte integrity, not semantic correctness of CRIU images or workload compatibility. `diff` also verifies both snapshots before reporting changes.
+
+On a Linux test VM with CRIU installed, run the real integration test:
+
+```bash
+sudo python3 tests/linux_smoke.py
+```
+
+It creates its own finite worker, checkpoints memory, lets the original advance, stops that worker, then restores the checkpoint. Success requires the random token to survive, the counter to rewind, and execution to progress. It also verifies the original snapshot after restore. Temporary artifacts and CRIU diagnostics are retained at the printed path. The restored worker exits automatically within 20 seconds. This integration test has not yet been validated on a Linux host; the portable unit tests use a simulated CRIU backend.
+
+`run` launches a process in a new session and logs output to `.execsnap/logs/`; it does not create a container. Stop the original process before restoring to avoid PID or port conflicts. Restore may fail when original PIDs, namespaces, sockets, or files conflict with the current host. The prototype does not isolate workloads, virtualize network connections, copy filesystem state, or promise fast restore. CRIU leaves the original process running during checkpoint. CRIU images may contain secrets; protect the store accordingly.
