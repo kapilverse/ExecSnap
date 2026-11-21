@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -198,6 +199,22 @@ def checkpoint(args):
             shutil.rmtree(tmp)
 
 
+def checkpoint_run(args):
+    metadata_path = ROOT / "runs" / f"{args.run}.json"
+    if not metadata_path.is_file():
+        raise FileNotFoundError(f"run metadata not found: {args.run}")
+    metadata = json.loads(metadata_path.read_text())
+    pid = metadata.get("workload_pid")
+    if not isinstance(pid, int):
+        raise ValueError("run metadata has no valid workload PID")
+    if metadata.get("isolated"):
+        raise RuntimeError(
+            "this run uses a nested PID namespace and is not checkpointable on this CRIU setup; "
+            "launch it with --checkpointable instead"
+        )
+    checkpoint(argparse.Namespace(pid=pid, name=args.name, files=args.files))
+
+
 def read_ref(name):
     data = json.loads(snapshot_path(name).read_text())
     key = data.get("object") if isinstance(data, dict) else None
@@ -224,9 +241,90 @@ def restore(args):
     shutil.copytree(obj, images)
     if digest(images) != obj.name:
         raise ValueError("restore copy integrity verification failed")
-    command("criu", "restore", "-D", str(images), "-W", str(work),
-            "--pidfile", str(work / "pid"), "--shell-job", "--restore-detached")
+    restore_command = ["criu", "restore", "-D", str(images), "-W", str(work),
+                       "--pidfile", str(work / "pid"), "--shell-job", "--restore-detached"]
+    if getattr(args, "sandbox", False):
+        criu_ns = shutil.which("criu-ns")
+        if criu_ns is None:
+            raise RuntimeError("sandboxed restore requires the CRIU criu-ns wrapper")
+        # criu-ns supplies a pseudo-init and remounts /proc, so the restored
+        # tree survives after the wrapper exits and can be dumped again.
+        restore_command = [criu_ns] + restore_command[1:]
+    command(*restore_command)
+    pid_file = work / "pid"
+    pid = int(pid_file.read_text().strip()) if pid_file.is_file() else None
     print(f"restored {args.name}; diagnostics={work}")
+    return pid
+
+
+def run_metadata(name):
+    path = ROOT / "runs" / f"{name}.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"run metadata not found: {name}")
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        raise ValueError(f"invalid run metadata: {name}")
+    return path, data
+
+
+def process_alive(pid):
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    if sys.platform == "linux":
+        return Path(f"/proc/{pid}").exists()
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def branch_run(args):
+    runs = ROOT / "runs"
+    target = runs / f"{args.name}.json"
+    if target.exists():
+        raise FileExistsError(f"run metadata already exists: {args.name}")
+    branch(args)
+    pid = restore(argparse.Namespace(name=args.name, sandbox=True))
+    if pid is None:
+        raise RuntimeError("sandboxed restore did not report a PID")
+    if not process_alive(pid):
+        raise RuntimeError("restore completed but the recorded restored PID is not alive")
+    runs.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps({
+        "name": args.name, "pid": pid, "workload_pid": pid,
+        "restored_from": args.source, "snapshot": args.name,
+        "created_at": time.time(), "managed": True,
+        "isolated": True, "isolation_mode": "criu-ns-pid-mount"
+    }, indent=2) + "\n")
+    print(f"branch-run {args.name} pid={pid}")
+
+
+def status(args):
+    runs = ROOT / "runs"
+    entries = []
+    for path in sorted(runs.glob("*.json")) if runs.exists() else []:
+        try:
+            data = json.loads(path.read_text())
+            pid = data.get("workload_pid", data.get("pid"))
+            entries.append({"name": path.stem, "pid": pid,
+                            "state": "running" if process_alive(pid) else "stopped",
+                            "snapshot": data.get("snapshot"),
+                            "isolated": data.get("isolated"),
+                            "isolation_mode": data.get("isolation_mode", "unknown")})
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            entries.append({"name": path.stem, "state": "invalid", "error": str(exc)})
+    print(json.dumps(entries, indent=2))
+
+
+def stop_run(args):
+    _, data = run_metadata(args.name)
+    pid = data.get("workload_pid", data.get("pid"))
+    if not process_alive(pid):
+        print(f"{args.name} already stopped")
+        return
+    os.kill(pid, signal.SIGTERM)
+    print(f"stopped {args.name} pid={pid}")
 
 
 def doctor(args):
@@ -281,10 +379,69 @@ def run(args):
         raise ValueError("specify a command after --")
     logs = ROOT / "logs"
     logs.mkdir(parents=True, exist_ok=True)
+    launch = program
+    cgroup_path = None
+    memory_max = getattr(args, "memory_max", None)
+    pids_max = getattr(args, "pids_max", None)
+    cpu_max = getattr(args, "cpu_max", None)
+    if any((memory_max, pids_max, cpu_max)):
+        if not hasattr(args, "memory_max"):
+            raise RuntimeError("cgroup limits are unavailable")
+        cgroup_root = Path("/sys/fs/cgroup/execsnap")
+        try:
+            cgroup_root.mkdir(parents=True, exist_ok=True)
+            cgroup_path = cgroup_root / args.name
+            cgroup_path.mkdir()
+            limits = {"memory.max": memory_max, "pids.max": pids_max,
+                      "cpu.max": cpu_max}
+            for filename, value in limits.items():
+                if value:
+                    (cgroup_path / filename).write_text(str(value))
+        except OSError as exc:
+            raise RuntimeError(f"unable to create cgroup (run as root): {exc}") from exc
+    if args.isolated:
+        if shutil.which("unshare") is None:
+            raise RuntimeError("isolated run requires util-linux unshare")
+        # Many hardened cloud images disable unprivileged user namespaces.
+        # When Execsnap is already root, use privileged namespaces directly;
+        # otherwise request the user namespace mapping explicitly.
+        namespace_flags = ["--mount", "--propagation", "private", "--pid", "--fork", "--mount-proc", "--net"]
+        if getattr(os, "geteuid", lambda: 1)() != 0:
+            namespace_flags = ["--user", "--map-root-user"] + namespace_flags
+        launch = ["unshare"] + namespace_flags + ["--"] + program
     with (logs / f"{args.name}.log").open("x") as output:
-        process = subprocess.Popen(program, stdin=subprocess.DEVNULL, stdout=output,
+        process = subprocess.Popen(launch, stdin=subprocess.DEVNULL, stdout=output,
                                    stderr=subprocess.STDOUT, start_new_session=True)
-    print(f"pid={process.pid} log={logs / (args.name + '.log')}")
+    workload_pid = process.pid
+    if args.isolated:
+        # unshare remains as the host-side supervisor; its first child is the
+        # process living in the new PID namespace and is the CRIU target.
+        children_file = Path(f"/proc/{process.pid}/task/{process.pid}/children")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                children = children_file.read_text().split()
+            except OSError:
+                children = []
+            if children:
+                workload_pid = int(children[0])
+                break
+            time.sleep(0.01)
+    if cgroup_path is not None:
+        try:
+            (cgroup_path / "cgroup.procs").write_text(str(process.pid))
+        except OSError as exc:
+            process.terminate()
+            raise RuntimeError(f"unable to attach process to cgroup: {exc}") from exc
+    metadata = ROOT / "runs"
+    metadata.mkdir(parents=True, exist_ok=True)
+    (metadata / f"{args.name}.json").write_text(json.dumps({
+        "name": args.name, "pid": process.pid, "workload_pid": workload_pid,
+        "isolated": args.isolated, "checkpointable": getattr(args, "checkpointable", False),
+        "command": program, "created_at": time.time(),
+        "cgroup": str(cgroup_path) if cgroup_path else None
+    }, indent=2) + "\n")
+    print(f"pid={process.pid} workload_pid={workload_pid} isolated={args.isolated} log={logs / (args.name + '.log')}")
 
 
 def list_refs(args):
@@ -384,11 +541,15 @@ def main():
     parser = argparse.ArgumentParser(description="Content addressed Linux process checkpoints")
     sub = parser.add_subparsers(dest="action", required=True)
     p = sub.add_parser("checkpoint"); p.add_argument("pid", type=int); p.add_argument("name"); p.add_argument("--files", help="directory to capture separately"); p.set_defaults(fn=checkpoint)
-    p = sub.add_parser("restore"); p.add_argument("name"); p.set_defaults(fn=restore)
+    p = sub.add_parser("checkpoint-run"); p.add_argument("run"); p.add_argument("name"); p.add_argument("--files", help="directory to capture separately"); p.set_defaults(fn=checkpoint_run)
+    p = sub.add_parser("restore"); p.add_argument("name"); p.add_argument("--sandbox", action="store_true", help="restore into a new PID and mount namespace"); p.set_defaults(fn=restore)
     p = sub.add_parser("branch"); p.add_argument("source"); p.add_argument("name"); p.set_defaults(fn=branch)
+    p = sub.add_parser("branch-run"); p.add_argument("source"); p.add_argument("name"); p.set_defaults(fn=branch_run)
     p = sub.add_parser("diff"); p.add_argument("left"); p.add_argument("right"); p.set_defaults(fn=diff)
-    p = sub.add_parser("run"); p.add_argument("name"); p.add_argument("program", nargs=argparse.REMAINDER); p.set_defaults(fn=run)
+    p = sub.add_parser("run"); p.add_argument("name"); mode = p.add_mutually_exclusive_group(); mode.add_argument("--isolated", action="store_true"); mode.add_argument("--checkpointable", action="store_true"); p.add_argument("--memory-max"); p.add_argument("--pids-max"); p.add_argument("--cpu-max"); p.add_argument("program", nargs=argparse.REMAINDER); p.set_defaults(fn=run)
     p = sub.add_parser("list"); p.set_defaults(fn=list_refs)
+    p = sub.add_parser("status"); p.set_defaults(fn=status)
+    p = sub.add_parser("stop"); p.add_argument("name"); p.set_defaults(fn=stop_run)
     p = sub.add_parser("verify"); p.add_argument("name"); p.set_defaults(fn=verify)
     p = sub.add_parser("doctor"); p.set_defaults(fn=doctor)
     p = sub.add_parser("inspect"); p.add_argument("name"); p.set_defaults(fn=inspect_snapshot)
