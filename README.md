@@ -17,7 +17,9 @@ To include an application data directory, use `checkpoint PID base --files /abso
 New filesystem objects use a versioned `v2-` hash that includes empty directories and Unix permission bits as well as file paths and contents. Existing filesystem objects with 64-character hashes remain readable. `diff` lists file changes; it does not list empty-directory or permission-only changes, though those changes affect object identity and `fsck` verification.
 
 ```bash
-python3 execsnap.py run demo -- python3 -m http.server 8765
+python3 execsnap.py run --checkpointable demo -- python3 examples/memory_worker.py /tmp/state.json
+python3 execsnap.py checkpoint-run demo base
+python3 execsnap.py run --isolated isolated-demo -- python3 examples/memory_worker.py /tmp/state.json
 python3 execsnap.py checkpoint <pid-from-run> base
 python3 execsnap.py list
 python3 execsnap.py branch base experiment
@@ -39,3 +41,7 @@ sudo python3 tests/linux_smoke.py
 It creates its own finite worker, checkpoints memory, lets the original advance, stops that worker, then restores the checkpoint. Success requires the random token to survive, the counter to rewind, and execution to progress. It also verifies the original snapshot after restore. Temporary artifacts and CRIU diagnostics are retained at the printed path. The restored worker exits automatically within 20 seconds. This integration test has not yet been validated on a Linux host; the portable unit tests use a simulated CRIU backend.
 
 `run` launches a process in a new session and logs output to `.execsnap/logs/`; it does not create a container. Stop the original process before restoring to avoid PID or port conflicts. Restore may fail when original PIDs, namespaces, sockets, or files conflict with the current host. The prototype does not isolate workloads, virtualize network connections, copy filesystem state, or promise fast restore. CRIU leaves the original process running during checkpoint. CRIU images may contain secrets; protect the store accordingly.
+
+`run --isolated NAME -- COMMAND` uses Linux `unshare` to create mount, PID, and network namespaces and a private `/proc`. It is a sandbox mode: on the current EC2/CRIU configuration, nested PID namespaces cannot be checkpointed. The network namespace starts disconnected. Root launches avoid a user namespace because hardened cloud images commonly disable unprivileged user namespaces.
+
+`run --checkpointable NAME -- COMMAND` is the CRIU-compatible execution mode. It records the workload PID and works with `checkpoint-run NAME SNAPSHOT`; it intentionally does not create a nested PID namespace. Cgroup limits can be requested with `--memory-max`, `--pids-max`, and `--cpu-max`, and require a writable cgroup v2 hierarchy (normally root). This mode is the supported path for the end-to-end run, checkpoint, restore, and branch workflow.
