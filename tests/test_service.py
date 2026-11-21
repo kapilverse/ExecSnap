@@ -1,0 +1,82 @@
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import execsnap_service
+
+
+class ServiceTests(unittest.TestCase):
+    def test_operation_ledger_persists_and_marks_interrupted_work_failed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            database = Path(temporary) / "control.db"
+            store = execsnap_service.OperationStore(database)
+            operation_id = store.create("verify", {"kind": "verify", "snapshot": "base"})
+            store.transition(operation_id, "running")
+            reopened = execsnap_service.OperationStore(database)
+            item = reopened.get(operation_id)
+            self.assertEqual(item["state"], "failed")
+            self.assertIn("restarted", item["error"])
+
+    def test_operation_ledger_records_successful_result(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = execsnap_service.OperationStore(Path(temporary) / "control.db")
+            operation_id = store.create("fsck", {"kind": "fsck"})
+            store.transition(operation_id, "running")
+            store.transition(operation_id, "succeeded", result={"ok": True})
+            item = store.get(operation_id)
+            self.assertEqual(item["state"], "succeeded")
+            self.assertEqual(item["result"], {"ok": True})
+
+    def test_token_requires_private_file_and_minimum_length(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "token"
+            path.write_text("a" * 32)
+            os.chmod(path, 0o600)
+            self.assertEqual(execsnap_service.load_token(path), "a" * 32)
+
+    def test_token_rejects_short_value(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "token"
+            path.write_text("short")
+            os.chmod(path, 0o600)
+            with self.assertRaisesRegex(RuntimeError, "32"):
+                execsnap_service.load_token(path)
+
+    def test_worker_runs_queued_operation_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = execsnap_service.OperationStore(Path(temporary) / "control.db")
+            operation_id = store.create("fsck", {"kind": "fsck"})
+            with patch.object(execsnap_service, "run_operation") as run:
+                worker = execsnap_service.OperationWorker(store)
+                worker.queue.join()
+            run.assert_called_once_with(store, operation_id, {"kind": "fsck"})
+
+    def test_request_validation_rejects_unsafe_checkpoint(self):
+        with self.assertRaisesRegex(ValueError, "PID"):
+            execsnap_service.validate_request({"kind": "checkpoint", "name": "one", "pid": 1})
+        with self.assertRaisesRegex(ValueError, "absolute"):
+            execsnap_service.validate_request({"kind": "checkpoint", "name": "one", "pid": 55, "files": "relative"})
+
+    def test_request_validation_accepts_supported_operation_shapes(self):
+        for request in (
+            {"kind": "verify", "snapshot": "base"}, {"kind": "fsck"},
+            {"kind": "checkpoint", "name": "snap_1", "pid": 55, "files": "/srv/app"},
+            {"kind": "restore", "name": "base", "sandbox": True},
+            {"kind": "branch", "source": "base", "name": "copy"}, {"kind": "stop", "name": "run"},
+        ):
+            execsnap_service.validate_request(request)
+
+    def test_metrics_include_operation_states_and_store_capacity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = execsnap_service.OperationStore(Path(temporary) / "control.db")
+            store.create("fsck", {"kind": "fsck"})
+            metrics = execsnap_service.render_metrics(store, Path(temporary))
+            self.assertIn('execsnap_operations{state="queued"} 1', metrics)
+            self.assertIn('execsnap_operations{state="failed"} 0', metrics)
+            self.assertIn('execsnap_store_bytes{kind="free"}', metrics)
+
+
+if __name__ == "__main__":
+    unittest.main()
