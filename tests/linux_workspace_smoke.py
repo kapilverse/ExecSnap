@@ -37,7 +37,7 @@ def time_direct_restore(store, env, delta, baseline, branches):
     elapsed = None
     start = time.perf_counter_ns()
     with subprocess.Popen([sys.executable, str(PROJECT / "execsnap.py"),
-                           "restore-delta", delta], env=env) as cli_process:
+                           "restore-delta", delta, "--trace"], env=env) as cli_process:
         try:
             while time.perf_counter_ns() - start < 60_000_000_000:
                 if cli_process.poll() not in (None, 0):
@@ -67,7 +67,22 @@ def time_direct_restore(store, env, delta, baseline, branches):
             if direct is not None and (direct / "pid").is_file():
                 pid = int((direct / "pid").read_text())
                 branches.append(("direct", pid, os.readlink(f"/proc/{pid}/ns/pid")))
-    return direct, elapsed
+    trace = json.loads((direct / "timing.json").read_text())
+    launch_at = (trace["launch_start_ns"] - start) / 1e6
+    launch_return = (trace["launch_return_ns"] - start) / 1e6
+    if elapsed < launch_at:
+        raise RuntimeError("observed fresh write before restore launch")
+    stages = trace["verification_and_reconstruction_ms"]
+    return direct, {
+        "cli_startup_ms": (trace["handler_enter_ns"] - start) / 1e6,
+        "parent_verify_ms": stages["parent_verify_ms"],
+        "reconstruct_ms": stages["reconstruct_ms"],
+        "child_verify_ms": stages["child_verify_ms"],
+        "launch_at_ms": launch_at,
+        "launch_to_fresh_write_ms": elapsed - launch_at,
+        "launch_call_ms": launch_return - launch_at,
+        "fresh_write_at_ms": elapsed,
+    }
 
 
 def main():
@@ -129,14 +144,15 @@ def main():
         baseline = json.loads((store / "files" / revision["files_object"] / "state.json").read_text())
         samples = []
         for index in range(args.ready_runs):
-            direct, elapsed = time_direct_restore(store, env, "generation-2-delta", baseline, branches)
-            samples.append(elapsed)
+            direct, sample = time_direct_restore(store, env, "generation-2-delta", baseline, branches)
+            samples.append(sample)
             if index + 1 < args.ready_runs:
                 _, pid, namespace = branches[-1]
                 if os.readlink(f"/proc/{pid}/ns/pid") == namespace:
                     os.kill(pid, 15)
-        print(json.dumps({"restore_to_fresh_write_ms": samples,
-                          "median_restore_to_fresh_write_ms": statistics.median(samples),
+        elapsed_samples = [sample["fresh_write_at_ms"] for sample in samples]
+        print(json.dumps({"restore_to_fresh_write_ms": elapsed_samples, "paired_samples": samples,
+                          "median_restore_to_fresh_write_ms": statistics.median(elapsed_samples),
                           "observer_poll_interval_ms": 2}), flush=True)
         captured_direct = wait_state(direct / "files/state.json", "a")
         (direct / "files/mode.txt").write_text("direct\n")

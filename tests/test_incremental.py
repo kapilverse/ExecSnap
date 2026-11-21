@@ -52,8 +52,12 @@ class IncrementalTests(unittest.TestCase):
                 payload = sum(i.file_size for i in archive.infolist() if i.filename not in ("header", "manifest"))
                 self.assertEqual(payload, 4096)
             with patch.object(execsnap.sys, "platform", "linux"), patch.object(execsnap, "restore_images") as launch:
-                execsnap.restore_delta(SimpleNamespace(delta="delta"))
+                execsnap.restore_delta(SimpleNamespace(delta="delta", trace=True))
                 _, _, private_images, sandbox, (private_files, mount_at) = launch.call_args.args
+                trace = json.loads((private_images.parent / "timing.json").read_text())
+                self.assertLessEqual(trace["handler_enter_ns"], trace["launch_start_ns"])
+                self.assertLessEqual(trace["launch_start_ns"], trace["launch_return_ns"])
+                self.assertGreater(trace["verification_and_reconstruction_ms"]["total_ms"], 0)
                 self.assertTrue(sandbox)
                 self.assertEqual(mount_at, files)
                 self.assertEqual((private_images / "pages-1.img").read_bytes(), updated)

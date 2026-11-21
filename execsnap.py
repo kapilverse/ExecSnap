@@ -386,11 +386,13 @@ def expand_checkpoint(args):
 
 
 def restore_delta(args):
+    entered = time.perf_counter_ns()
     if sys.platform != "linux":
         raise RuntimeError("restore-delta requires Linux")
     work = work_directory("restore-delta-")
     print(f"delta restore directory={work}", flush=True)
-    meta, images, files = reconstruct_checkpoint(args.delta, work)
+    timings = {} if getattr(args, "trace", False) else None
+    meta, images, files = reconstruct_checkpoint(args.delta, work, timings=timings)
     original = meta.get("files_source")
     if not isinstance(original, str):
         raise ValueError("delta lacks an original application data path")
@@ -399,7 +401,14 @@ def restore_delta(args):
             or target == Path(target.anchor) or target == ROOT or target in ROOT.parents
             or ROOT in target.parents):
         raise ValueError("invalid workspace mount destination")
-    return restore_images(args.delta, work, images, True, (files, target))
+    launch_start = time.perf_counter_ns()
+    pid = restore_images(args.delta, work, images, True, (files, target))
+    if timings is not None:
+        trace = {"delta": args.delta, "handler_enter_ns": entered,
+                 "launch_start_ns": launch_start, "launch_return_ns": time.perf_counter_ns(),
+                 "verification_and_reconstruction_ms": timings}
+        (work / "timing.json").write_text(json.dumps(trace, indent=2) + "\n")
+    return pid
 
 
 def checkpoint_run(args):
@@ -949,7 +958,8 @@ def main():
     p = sub.add_parser("benchmark-delta", help="time verified reconstruction on the store filesystem")
     p.add_argument("delta"); p.add_argument("--runs", type=int, default=3); p.set_defaults(fn=benchmark_delta)
     p = sub.add_parser("restore-delta", help="restore a delta with a private copy of its captured files")
-    p.add_argument("delta"); p.set_defaults(fn=restore_delta)
+    p.add_argument("delta"); p.add_argument("--trace", action="store_true",
+        help="save paired restore timings in the operation directory"); p.set_defaults(fn=restore_delta)
     p = sub.add_parser("restore"); p.add_argument("name"); p.add_argument("--sandbox", action="store_true", help="restore into a new PID and mount namespace"); p.set_defaults(fn=restore)
     p = sub.add_parser("branch"); p.add_argument("source"); p.add_argument("name"); p.set_defaults(fn=branch)
     p = sub.add_parser("branch-run"); p.add_argument("source"); p.add_argument("name"); p.add_argument("--workspace", help="mount a prepared workspace before restore"); p.set_defaults(fn=branch_run)
