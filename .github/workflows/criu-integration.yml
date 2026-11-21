@@ -1,0 +1,25 @@
+name: Privileged CRIU integration
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  criu:
+    # This label must belong to a dedicated disposable Linux VM prepared as
+    # documented in deploy/OPERATIONS.md. Do not run this on a shared runner.
+    runs-on: [self-hosted, linux, x64, execsnap-criu]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify privileged CRIU host
+        run: |
+          sudo -n true
+          sudo -n criu --version
+          sudo -n python3 execsnap.py doctor
+      - name: Checkpoint and restore a live process
+        run: sudo -n python3 tests/linux_smoke.py
+      - name: Restore concurrent private workspaces
+        run: sudo -n python3 tests/linux_workspace_smoke.py --ready-runs 3
