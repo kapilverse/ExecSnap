@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "execsnap"
+version = "0.1.0"
+description = "Single-host CRIU checkpoint and restore control plane"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "ExecSnap contributors"}]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+]
+
+[project.scripts]
+execsnap = "execsnap:main"
+execsnap-service = "execsnap_service:main"
+execsnap-backup = "backup_store:main"
+execsnap-restore = "restore_backup:main"
+
+[tool.setuptools]
+py-modules = ["execsnap", "incremental", "private_copy", "execsnap_service", "backup_store", "restore_backup"]
