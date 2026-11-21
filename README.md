@@ -71,6 +71,16 @@ tests only on a disposable self-hosted runner carrying the `execsnap-criu`
 label. See [deploy/OPERATIONS.md](deploy/OPERATIONS.md) for host setup,
 security boundaries, backup/restore, and incident response.
 
+## Installation and releases
+
+ExecSnap is packaged as a Python project for controlled installation. On the
+Linux host, install a pinned released wheel rather than copying individual
+scripts: `python3 -m pip install execsnap-0.1.0-py3-none-any.whl`. This
+installs `execsnap`, `execsnap-service`, `execsnap-backup`, and
+`execsnap-restore` commands. The release workflow builds distributable
+artifacts on version-tag pushes such as `v0.1.0`; publishing them to a package
+registry is intentionally a separate, credentialed release decision.
+
 For a Linux host, create a dedicated `execsnap` account, make the store owned
 by that account, and create `/etc/execsnap/api.token` containing a random token
 of at least 32 characters with mode `0600`. Deploy
