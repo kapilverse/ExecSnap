@@ -54,24 +54,42 @@ def main():
         if original.poll() is not None:
             raise RuntimeError("original worker exited before checkpoint")
         cli("checkpoint", str(original.pid), "base", "--files", str(data))
+        original.terminate()
+        original.wait(timeout=5)
+        (data / "mode.txt").write_text("host-sentinel\n")
         base = json.loads((store / "refs" / "base").read_text())
         for name in ("a", "b"):
             cli("workspace", "base", name)
             work = store / "workspaces" / name / "data"
             (work / "mode.txt").write_text(name + "\n")
-            cli("branch-run", "base", name)
+            cli("branch-run", "base", name, "--workspace", name)
             pid = json.loads((store / "runs" / f"{name}.json").read_text())["workload_pid"]
             branches.append((name, pid, os.readlink(f"/proc/{pid}/ns/pid")))
-            cli("attach-workspace", name, name)
         a = wait_state(store / "workspaces/a/data/state.json", "a")
         b = wait_state(store / "workspaces/b/data/state.json", "b")
         if a["token"] != b["token"]:
             raise RuntimeError("restored branches did not preserve the same memory token")
-        if (data / "state.json").exists() or (data / "mode.txt").read_text() != "hold\n":
+        if (data / "state.json").exists() or (data / "mode.txt").read_text() != "host-sentinel\n":
             raise RuntimeError("branch worker wrote into the base application directory")
         a_path = store / "workspaces/a/data/state.json"
         b_path = store / "workspaces/b/data/state.json"
         before = json.loads(b_path.read_text())["counter"]
+        cli("checkpoint-branch", "a", "generation-2")
+        cli("verify", "generation-2")
+        cli("workspace", "generation-2", "c")
+        child = store / "workspaces/c/data"
+        captured = json.loads((child / "state.json").read_text())
+        if captured["mode"] != "a" or captured["counter"] < a["counter"]:
+            raise RuntimeError("second checkpoint lost branch a's filesystem progress")
+        (child / "mode.txt").write_text("c\n")
+        cli("branch-run", "generation-2", "c", "--workspace", "c")
+        pid = json.loads((store / "runs/c.json").read_text())["workload_pid"]
+        branches.append(("c", pid, os.readlink(f"/proc/{pid}/ns/pid")))
+        resumed = wait_state(child / "state.json", "c")
+        if (resumed["token"] != a["token"] or resumed["first_counter"] not in
+                (captured["counter"], captured["counter"] + 1)):
+            raise RuntimeError("second restore lost the captured in-memory counter or token")
+        print("PASS: second-generation restore preserved branch files, counter and token")
         cli("stop", "a")
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline and json.loads(b_path.read_text())["counter"] <= before:

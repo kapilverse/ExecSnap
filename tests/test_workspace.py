@@ -1,4 +1,6 @@
 import json
+import io
+from contextlib import redirect_stdout
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -8,6 +10,31 @@ import execsnap
 
 
 class WorkspaceTests(unittest.TestCase):
+    def test_commit_pins_new_files_and_parent_memory(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(execsnap, "ROOT", Path(tmp) / "store"):
+            source = Path(tmp) / "app"
+            source.mkdir()
+            (source / "value").write_text("old")
+            images = Path(tmp) / "images"
+            images.mkdir()
+            (images / "inventory.img").write_bytes(b"fixture")
+            memory = execsnap.digest(images)
+            (execsnap.ROOT / "objects").mkdir(parents=True)
+            images.rename(execsnap.ROOT / "objects" / memory)
+            execsnap.publish_ref("base", {"object": memory, "files_object": execsnap.capture_files(source)})
+            execsnap.workspace(SimpleNamespace(source="base", name="a"))
+            value = execsnap.ROOT / "workspaces/a/data/value"
+            value.write_text("edited")
+            args = SimpleNamespace(name="a", revision="v2")
+            execsnap.workspace_commit(args)
+            value.write_text("later")
+            revision = execsnap.read_ref("v2")
+            self.assertEqual(revision["object"], memory)
+            self.assertEqual((execsnap.files_object(revision) / "value").read_text(), "edited")
+            self.assertEqual((execsnap.files_object(execsnap.read_ref("base")) / "value").read_text(), "old")
+            with self.assertRaises(FileExistsError):
+                execsnap.workspace_commit(args)
+
     def test_mutations_are_private_and_duplicate_names_preserve_data(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -23,6 +50,17 @@ class WorkspaceTests(unittest.TestCase):
                 b = root / "store/workspaces/b/data"
                 (a / "value").write_text("branch a")
                 (a / "new").write_text("private")
+                (a / "empty").mkdir()
+                with redirect_stdout(io.StringIO()) as out:
+                    execsnap.workspace_diff(SimpleNamespace(name="a"))
+                self.assertEqual(json.loads(out.getvalue()), {
+                    "workspace": "a", "base": "base", "added": ["empty", "new"],
+                    "changed": ["value"], "removed": []})
+                (b / "value").unlink()
+                with redirect_stdout(io.StringIO()) as out:
+                    execsnap.workspace_diff(SimpleNamespace(name="b"))
+                self.assertEqual(json.loads(out.getvalue())["removed"], ["value"])
+                (b / "value").write_text("base")
                 self.assertEqual((b / "value").read_text(), "base")
                 self.assertFalse((b / "new").exists())
                 base = execsnap.files_object(execsnap.read_ref("base"))

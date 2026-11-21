@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import signal
 import stat
 import subprocess
@@ -52,19 +53,29 @@ def publish_ref(name, data):
         Path(path).unlink(missing_ok=True)
 
 
-def inventory(folder):
+def inventory(folder, *, include_tree=False):
     if not folder.is_dir():
         raise FileNotFoundError(folder)
     result = {}
     for path in sorted(folder.rglob("*")):
         if path.is_symlink():
             raise ValueError("snapshot image symlinks are unsupported")
+        key = path.relative_to(folder).as_posix()
+        if include_tree:
+            mode = path.lstat().st_mode
+            if stat.S_ISDIR(mode):
+                result[key] = {"kind": "directory", "mode": stat.S_IMODE(mode)}
+                continue
+            if not stat.S_ISREG(mode):
+                raise ValueError(f"unsupported workspace entry: {key}")
         if path.is_file():
             h = hashlib.sha256()
             with path.open("rb") as file:
                 while chunk := file.read(1024 * 1024):
                     h.update(chunk)
-            result[path.relative_to(folder).as_posix()] = {"bytes": path.stat().st_size, "sha256": h.hexdigest()}
+            result[key] = {"bytes": path.stat().st_size, "sha256": h.hexdigest()}
+            if include_tree:
+                result[key].update(kind="file", mode=stat.S_IMODE(mode))
     return result
 
 
@@ -135,6 +146,10 @@ def capture_files(source):
         raise ValueError("filesystem source must be a real directory")
     if source == ROOT or ROOT in source.parents or source in ROOT.parents:
         raise ValueError("filesystem source must not contain or be inside the snapshot store")
+    return store_files_tree(source)
+
+
+def store_files_tree(source):
     staging = ROOT / "staging"
     staging.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix="files-", dir=staging))
@@ -148,6 +163,9 @@ def capture_files(source):
             else:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(path, dest, follow_symlinks=False)
+        for path in reversed(sorted(source.rglob("*"))):
+            if path.is_dir():
+                shutil.copymode(path, tmp / path.relative_to(source))
         key = files_digest(tmp)
         target = ROOT / "files" / key
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -178,7 +196,20 @@ def checkpoint(args):
     tmp = Path(tempfile.mkdtemp(prefix="dump-", dir=staging))
     try:
         work = work_directory("dump-")
-        command("criu", "dump", "-t", str(args.pid), "-D", str(tmp), "-W", str(work), "--shell-job", "--leave-running")
+        backend = "criu"
+        extra = []
+        live = getattr(args, "live_workspace", None)
+        if live:
+            backend = "criu-ns"
+            frozen = work / "frozen-files"
+            hook = work / "capture-files"
+            hook.write_text(
+                '#!/bin/sh\nset -eu\n[ "$CRTOOLS_SCRIPT_ACTION" = post-dump ] || exit 0\n'
+                + shlex.join(["cp", "-a", "--", str(live), str(frozen)]) + "\n")
+            hook.chmod(0o700)
+            extra = ["--action-script", shlex.quote(str(hook))]
+        command(backend, "dump", "-t", str(args.pid), "-D", str(tmp), "-W", str(work),
+                "--shell-job", "--leave-running", *extra)
         if not (tmp / "inventory.img").is_file() or (tmp / "inventory.img").stat().st_size == 0:
             raise ValueError("CRIU produced no nonempty inventory.img; checkpoint rejected")
         key = digest(tmp)
@@ -191,7 +222,12 @@ def checkpoint(args):
         else:
             tmp.rename(target)
         metadata = {"object": key, "pid": args.pid, "created_at": time.time()}
-        if getattr(args, "files", None):
+        if live:
+            if not frozen.is_dir() or frozen.is_symlink():
+                raise ValueError("CRIU did not capture the frozen workspace")
+            metadata.update(files_object=store_files_tree(frozen), files_source=args.original,
+                            branched_from=args.parent)
+        elif getattr(args, "files", None):
             metadata["files_object"] = capture_files(args.files)
             metadata["files_source"] = str(Path(args.files).resolve())
         publish_ref(args.name, metadata)
@@ -199,6 +235,22 @@ def checkpoint(args):
     finally:
         if tmp.exists():
             shutil.rmtree(tmp)
+
+
+def checkpoint_branch(args):
+    snapshot_path(args.run)
+    _, run = run_metadata(args.run)
+    if run.get("isolation_mode") != "criu-ns-pid-mount" or not run.get("workspace"):
+        raise ValueError("a restored branch with an attached workspace is required")
+    source, _, _, _ = workspace_base(run["workspace"])
+    parent = read_ref(run["snapshot"])
+    original = parent.get("files_source")
+    pid = run["workload_pid"]
+    if (not original or original != run.get("workspace_target") or not process_alive(pid)
+            or not workspace_visible(pid, source, Path(original))):
+        raise ValueError("live branch workspace mount could not be verified")
+    checkpoint(argparse.Namespace(pid=pid, name=args.name, live_workspace=source,
+                                  original=original, parent=run["snapshot"]))
 
 
 def checkpoint_run(args):
@@ -252,6 +304,17 @@ def restore(args):
         # criu-ns supplies a pseudo-init and remounts /proc, so the restored
         # tree survives after the wrapper exits and can be dumped again.
         restore_command = [criu_ns] + restore_command[1:]
+    binding = getattr(args, "binding", None)
+    if binding:
+        source, target = binding
+        # Only the mount namespace changes here. criu-ns still reports the
+        # restored PID from the host PID namespace.
+        restore_command = [
+            "unshare", "--mount", "--propagation", "private", "--",
+            "/bin/sh", "-ec",
+            'mount --bind "$1" "$2"; test "$1" -ef "$2"; shift 2; exec "$@"',
+            "execsnap-restore", str(source), str(target), *restore_command,
+        ]
     command(*restore_command)
     pid_file = work / "pid"
     pid = int(pid_file.read_text().strip()) if pid_file.is_file() else None
@@ -286,8 +349,31 @@ def branch_run(args):
     target = runs / f"{args.name}.json"
     if target.exists():
         raise FileExistsError(f"run metadata already exists: {args.name}")
+    workspace_name = getattr(args, "workspace", None)
+    binding = None
+    attachment = {}
+    if workspace_name is not None:
+        snapshot_path(workspace_name)
+        directory = ROOT / "workspaces" / workspace_name
+        meta = json.loads((directory / "workspace.json").read_text())
+        ref = read_ref(args.source)
+        if not ref.get("files_object") or meta.get("files_object") != ref["files_object"]:
+            raise ValueError("workspace does not match the snapshot's captured files")
+        original = ref.get("files_source")
+        if not original or meta.get("original_path") != original:
+            raise ValueError("workspace does not match the original data path")
+        mount_at = Path(original)
+        source = directory / "data"
+        if (not source.is_dir() or source.resolve() != source or
+                not mount_at.is_absolute() or mount_at.resolve() != mount_at or
+                not mount_at.is_dir() or mount_at == Path(mount_at.anchor) or
+                mount_at == ROOT or mount_at in ROOT.parents or ROOT in mount_at.parents):
+            raise ValueError("invalid workspace data directory or mount destination")
+        binding = source, mount_at
+        attachment = {"workspace": workspace_name, "workspace_path": str(source),
+                      "workspace_target": str(mount_at)}
     branch(args)
-    pid = restore(argparse.Namespace(name=args.name, sandbox=True))
+    pid = restore(argparse.Namespace(name=args.name, sandbox=True, binding=binding))
     if pid is None:
         raise RuntimeError("sandboxed restore did not report a PID")
     if not process_alive(pid):
@@ -295,7 +381,7 @@ def branch_run(args):
     runs.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps({
         "name": args.name, "pid": pid, "workload_pid": pid,
-        "restored_from": args.source, "snapshot": args.name,
+        "restored_from": args.source, "snapshot": args.name, **attachment,
         "created_at": time.time(), "managed": True,
         "isolated": True, "isolation_mode": "criu-ns-pid-mount"
     }, indent=2) + "\n")
@@ -582,6 +668,47 @@ def audit_store():
             "filesystem_objects": files, "unreferenced_filesystem_objects": sorted(set(files) - file_refs), "errors": errors}
 
 
+def workspace_base(name):
+    snapshot_path(name)
+    directory = ROOT / "workspaces" / name
+    data = directory / "data"
+    if data.resolve() != data or not data.is_dir():
+        raise ValueError("workspace data must be an existing real directory")
+    meta = json.loads((directory / "workspace.json").read_text())
+    if not isinstance(meta, dict) or not isinstance(meta.get("source"), str):
+        raise ValueError("invalid workspace metadata")
+    ref = read_ref(meta["source"])
+    if not ref.get("files_object") or ref["files_object"] != meta.get("files_object"):
+        raise ValueError("workspace base does not match its snapshot reference")
+    return data, meta["source"], ref, files_object(ref)
+
+
+def workspace_commit(args):
+    if snapshot_path(args.revision).exists():
+        raise FileExistsError(f"revision already exists: {args.revision}")
+    data, parent, ref, _ = workspace_base(args.name)
+    if digest(ROOT / "objects" / ref["object"]) != ref["object"]:
+        raise ValueError("base checkpoint integrity verification failed")
+    expected = files_digest(data)
+    key = store_files_tree(data)
+    if key != expected or files_digest(data) != expected:
+        raise RuntimeError("workspace changed during capture; pause writers and retry")
+    publish_ref(args.revision, {**ref, "files_object": key, "branched_from": parent,
+                                "workspace_source": args.name, "created_at": time.time()})
+    print(f"{args.revision} files={key} memory_from={parent}")
+
+
+def workspace_diff(args):
+    data, parent, _, base = workspace_base(args.name)
+    before = inventory(base, include_tree=True)
+    after = inventory(data, include_tree=True)
+    print(json.dumps({"workspace": args.name, "base": parent,
+                      "added": sorted(after.keys() - before.keys()),
+                      "removed": sorted(before.keys() - after.keys()),
+                      "changed": sorted(k for k in before.keys() & after.keys()
+                                        if before[k] != after[k])}, indent=2))
+
+
 def workspace(args):
     """Materialize private application data; does not remap a restored process."""
     snapshot_path(args.name)  # Validate before using the name as a path.
@@ -633,9 +760,10 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     p = sub.add_parser("checkpoint"); p.add_argument("pid", type=int); p.add_argument("name"); p.add_argument("--files", help="directory to capture separately"); p.set_defaults(fn=checkpoint)
     p = sub.add_parser("checkpoint-run"); p.add_argument("run"); p.add_argument("name"); p.add_argument("--files", help="directory to capture separately"); p.set_defaults(fn=checkpoint_run)
+    p = sub.add_parser("checkpoint-branch"); p.add_argument("run"); p.add_argument("name"); p.set_defaults(fn=checkpoint_branch)
     p = sub.add_parser("restore"); p.add_argument("name"); p.add_argument("--sandbox", action="store_true", help="restore into a new PID and mount namespace"); p.set_defaults(fn=restore)
     p = sub.add_parser("branch"); p.add_argument("source"); p.add_argument("name"); p.set_defaults(fn=branch)
-    p = sub.add_parser("branch-run"); p.add_argument("source"); p.add_argument("name"); p.set_defaults(fn=branch_run)
+    p = sub.add_parser("branch-run"); p.add_argument("source"); p.add_argument("name"); p.add_argument("--workspace", help="mount a prepared workspace before restore"); p.set_defaults(fn=branch_run)
     p = sub.add_parser("diff"); p.add_argument("left"); p.add_argument("right"); p.set_defaults(fn=diff)
     p = sub.add_parser("run"); p.add_argument("name"); mode = p.add_mutually_exclusive_group(); mode.add_argument("--isolated", action="store_true"); mode.add_argument("--checkpointable", action="store_true"); p.add_argument("--memory-max"); p.add_argument("--pids-max"); p.add_argument("--cpu-max"); p.add_argument("program", nargs=argparse.REMAINDER); p.set_defaults(fn=run)
     p = sub.add_parser("list"); p.set_defaults(fn=list_refs)
@@ -647,6 +775,8 @@ def main():
     p = sub.add_parser("fsck"); p.set_defaults(fn=fsck)
     p = sub.add_parser("checkout"); p.add_argument("name"); p.add_argument("destination"); p.set_defaults(fn=checkout)
     p = sub.add_parser("workspace"); p.add_argument("source"); p.add_argument("name"); p.set_defaults(fn=workspace)
+    p = sub.add_parser("workspace-diff"); p.add_argument("name"); p.set_defaults(fn=workspace_diff)
+    p = sub.add_parser("workspace-commit"); p.add_argument("name"); p.add_argument("revision"); p.set_defaults(fn=workspace_commit)
     p = sub.add_parser("attach-workspace"); p.add_argument("run"); p.add_argument("workspace"); p.set_defaults(fn=attach_workspace)
     args = parser.parse_args()
     try:
