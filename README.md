@@ -1,19 +1,4 @@
-<div align="center">
-  <img src="assets/execsnap-hero.svg" alt="ExecSnap — Checkpoint. Branch. Restore." width="100%" />
-
-  <br />
-
-  <strong>CRIU-powered process checkpointing for a production-oriented single Linux host.</strong>
-
-  <br /><br />
-
-  <img src="https://img.shields.io/badge/platform-Linux-FCC624?style=for-the-badge&amp;logo=linux&amp;logoColor=black" alt="Linux" />
-  <img src="https://img.shields.io/badge/runtime-CRIU_4.2-0EA5E9?style=for-the-badge" alt="CRIU 4.2" />
-  <img src="https://img.shields.io/badge/release-v0.1.0-14B8A6?style=for-the-badge" alt="v0.1.0" />
-  <img src="https://img.shields.io/badge/validation-EC2_passed-22C55E?style=for-the-badge" alt="EC2 validation passed" />
-</div>
-
-<br />
+# ExecSnap
 
 ## What is ExecSnap?
 
