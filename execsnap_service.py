@@ -108,6 +108,20 @@ class OperationStore:
             rows = connection.execute("SELECT state, COUNT(*) FROM operations GROUP BY state").fetchall()
         return {state: count for state, count in rows}
 
+    def terminal_before(self, cutoff):
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT id,kind,state,finished_at FROM operations "
+                "WHERE state IN ('succeeded','failed') AND finished_at < ? ORDER BY finished_at", (cutoff,)
+            ).fetchall()
+
+    def prune_terminal(self, cutoff, *, apply=False):
+        candidates = self.terminal_before(cutoff)
+        if apply and candidates:
+            with self._lock, self._connect() as connection:
+                connection.execute("DELETE FROM operations WHERE state IN ('succeeded','failed') AND finished_at < ?", (cutoff,))
+        return [{"id": row[0], "kind": row[1], "state": row[2], "finished_at": row[3]} for row in candidates]
+
 
 class ServiceLock:
     """Advisory process lock: only one daemon may control a store."""
@@ -275,9 +289,15 @@ def validate_snapshot(value, field):
 
 def validate_request(request):
     kind = request.get("kind")
-    if kind not in ("verify", "fsck", "checkpoint", "restore", "branch", "stop"):
+    if kind not in ("verify", "fsck", "checkpoint", "restore", "branch", "stop", "prune_operations"):
         raise ValueError("unsupported operation kind")
     if kind == "fsck":
+        return
+    if kind == "prune_operations":
+        if type(request.get("retain_days")) is not int or request["retain_days"] < 1:
+            raise ValueError("prune_operations requires retain_days of at least 1")
+        if "apply" in request and type(request["apply"]) is not bool:
+            raise ValueError("apply must be a boolean")
         return
     if kind == "checkpoint":
         validate_snapshot(request.get("name"), "name")
@@ -319,6 +339,11 @@ def run_operation(operations, operation_id, request):
         elif request["kind"] == "branch":
             execsnap.branch(argparse.Namespace(source=request["source"], name=request["name"]))
             result = {"source": request["source"], "snapshot": request["name"], "branched": True}
+        elif request["kind"] == "prune_operations":
+            cutoff = time.time() - request["retain_days"] * 86400
+            candidates = operations.prune_terminal(cutoff, apply=request.get("apply", False))
+            result = {"retain_days": request["retain_days"], "apply": request.get("apply", False),
+                      "candidate_count": len(candidates), "candidates": candidates}
         else:
             execsnap.stop_run(argparse.Namespace(name=request["name"]))
             result = {"run": request["name"], "stopped": True}
