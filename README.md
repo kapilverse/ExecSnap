@@ -85,6 +85,10 @@ For the final deployment gate on the actual Linux CRIU host, run
 [`deploy/validate_host.sh`](deploy/validate_host.sh), followed by its `--full`
 mode before admitting workloads.
 
+For automated offline backups, install
+`deploy/execsnap-backup.service` and `deploy/execsnap-backup.timer`; the full
+setup and recovery expectations are in `deploy/OPERATIONS.md`.
+
 ## Installation and releases
 
 ExecSnap is packaged as a Python project for controlled installation. On the
