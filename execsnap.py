@@ -310,11 +310,14 @@ def save_delta(name, parent, images, files, metadata):
     print(f"incremental {name}: reused {shared} bytes, stored {changed} changed bytes")
 
 
-def reconstruct_checkpoint(delta, work):
+def reconstruct_checkpoint(delta, work, *, timings=None):
     import zipfile
     from incremental import expand_delta
     snapshot_path(delta)
     archive = ROOT / "deltas" / (delta + ".zip")
+    if archive.is_symlink() or not archive.is_file():
+        raise ValueError(f"expected a regular delta archive: {archive}")
+    start = time.perf_counter_ns()
     with zipfile.ZipFile(archive) as src:
         header = json.loads(src.read("header"))
     base, old_images, old_files = delta_parent(header["parent"])
@@ -324,13 +327,44 @@ def reconstruct_checkpoint(delta, work):
     meta = header["revision"]
     if meta.get("files_source") != base.get("files_source") or meta.get("branched_from") != header["parent"]:
         raise ValueError("incremental revision metadata does not match parent")
+    parent_done = time.perf_counter_ns()
     images, files = work / "images", work / "files"
     images.mkdir()
     files.mkdir()
     expand_delta(archive, {"images": (old_images, images), "files": (old_files, files)})
+    expand_done = time.perf_counter_ns()
     if digest(images) != meta["object"] or files_digest(files) != meta["files_object"]:
         raise ValueError("reconstructed snapshot failed integrity verification")
+    if timings is not None:
+        finished = time.perf_counter_ns()
+        timings.update(parent_verify_ms=(parent_done-start)/1e6,
+                       reconstruct_ms=(expand_done-parent_done)/1e6,
+                       child_verify_ms=(finished-expand_done)/1e6,
+                       total_ms=(finished-start)/1e6)
     return meta, images, files
+
+
+def benchmark_delta(args):
+    import statistics
+    if args.runs < 1:
+        raise ValueError("--runs must be at least 1")
+    snapshot_path(args.delta)
+    samples = []
+    for _ in range(args.runs):
+        sample = {}
+        # Use the store's filesystem, like a real restore. Exclude cleanup.
+        with tempfile.TemporaryDirectory(dir=ROOT, prefix="bench-") as scratch:
+            meta, images, files = reconstruct_checkpoint(args.delta, Path(scratch), timings=sample)
+            if not samples:
+                payload = sum(p.stat().st_size for tree in (images, files)
+                              for p in tree.rglob("*") if p.is_file())
+        samples.append(sample)
+    print(json.dumps({"delta": args.delta, "parent": meta["branched_from"],
+                      "runs": args.runs, "reconstructed_bytes": payload,
+                      "archive_bytes": (ROOT / "deltas" / (args.delta + ".zip")).stat().st_size,
+                      "samples": samples,
+                      "median_total_ms": statistics.median(s["total_ms"] for s in samples)},
+                     indent=2))
 
 
 def expand_checkpoint(args):
@@ -912,6 +946,8 @@ def main():
     p = sub.add_parser("checkpoint-branch"); p.add_argument("run"); p.add_argument("name"); p.add_argument("--incremental", action="store_true"); p.set_defaults(fn=checkpoint_branch)
     p = sub.add_parser("expand-checkpoint"); p.add_argument("delta"); p.add_argument("name"); p.set_defaults(fn=expand_checkpoint)
     p = sub.add_parser("verify-delta", help="reconstruct and verify one incremental archive"); p.add_argument("delta"); p.set_defaults(fn=verify_delta)
+    p = sub.add_parser("benchmark-delta", help="time verified reconstruction on the store filesystem")
+    p.add_argument("delta"); p.add_argument("--runs", type=int, default=3); p.set_defaults(fn=benchmark_delta)
     p = sub.add_parser("restore-delta", help="restore a delta with a private copy of its captured files")
     p.add_argument("delta"); p.set_defaults(fn=restore_delta)
     p = sub.add_parser("restore"); p.add_argument("name"); p.add_argument("--sandbox", action="store_true", help="restore into a new PID and mount namespace"); p.set_defaults(fn=restore)

@@ -1,4 +1,8 @@
 import tempfile
+import json
+import os
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,6 +36,17 @@ class IncrementalTests(unittest.TestCase):
             meta = {"object": key, "files_object": execsnap.files_digest(files), "branched_from": "base",
                     "files_source": str(files)}
             execsnap.save_delta("delta", "base", images, files, meta)
+            result = subprocess.run(
+                [sys.executable, execsnap.__file__, "benchmark-delta", "delta", "--runs", "2"],
+                check=True, capture_output=True, text=True,
+                env=dict(os.environ, EXECSNAP_STORE=str(execsnap.ROOT)))
+            timings = json.loads(result.stdout)
+            self.assertEqual(timings["reconstructed_bytes"], len(updated))
+            self.assertEqual(len(timings["samples"]), 2)
+            for sample in timings["samples"]:
+                self.assertAlmostEqual(sample["total_ms"], sample["parent_verify_ms"] +
+                                       sample["reconstruct_ms"] + sample["child_verify_ms"])
+            self.assertFalse(list(execsnap.ROOT.glob("bench-*")))
             import zipfile
             with zipfile.ZipFile(execsnap.ROOT / "deltas/delta.zip") as archive:
                 payload = sum(i.file_size for i in archive.infolist() if i.filename not in ("header", "manifest"))
