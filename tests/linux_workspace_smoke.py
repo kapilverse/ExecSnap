@@ -78,6 +78,8 @@ def time_direct_restore(store, env, delta, baseline, branches):
         "parent_verify_ms": stages["parent_verify_ms"],
         "reconstruct_ms": stages["reconstruct_ms"],
         "child_verify_ms": stages["child_verify_ms"],
+        "parent_file_copies": stages["parent_file_copies"],
+        "archive_layout": stages["archive_layout"],
         "launch_at_ms": launch_at,
         "launch_to_fresh_write_ms": elapsed - launch_at,
         "launch_call_ms": launch_return - launch_at,
@@ -136,7 +138,6 @@ def main():
             raise RuntimeError("branch worker wrote into the base application directory")
         a_path = store / "workspaces/a/data/state.json"
         b_path = store / "workspaces/b/data/state.json"
-        before = json.loads(b_path.read_text())["counter"]
         cli("checkpoint-branch", "a", "generation-2-delta", "--incremental")
         cli("verify-delta", "generation-2-delta")
         cli("expand-checkpoint", "generation-2-delta", "generation-2")
@@ -178,6 +179,7 @@ def main():
             raise RuntimeError("second restore lost the captured in-memory counter or token")
         print("PASS: second-generation restore preserved branch files, counter and token")
         cli("stop", "a")
+        before = json.loads(b_path.read_text())["counter"]
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline and json.loads(b_path.read_text())["counter"] <= before:
             time.sleep(0.1)

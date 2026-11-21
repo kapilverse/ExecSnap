@@ -44,6 +44,7 @@ class IncrementalTests(unittest.TestCase):
             self.assertEqual(timings["reconstructed_bytes"], len(updated))
             self.assertEqual(len(timings["samples"]), 2)
             for sample in timings["samples"]:
+                self.assertEqual(sum(sample["parent_file_copies"].values()), 1)
                 self.assertAlmostEqual(sample["total_ms"], sample["parent_verify_ms"] +
                                        sample["reconstruct_ms"] + sample["child_verify_ms"])
             self.assertFalse(list(execsnap.ROOT.glob("bench-*")))
