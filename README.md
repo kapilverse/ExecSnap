@@ -1,114 +1,136 @@
-# ExecSnap
+<div align="center">
+  <img src="assets/execsnap-hero.svg" alt="ExecSnap — Checkpoint. Branch. Restore." width="100%" />
 
-**Production-oriented, single-host Linux checkpoint and restore platform built on CRIU.**
+  <br />
 
-ExecSnap captures a running Linux process, its CRIU image, and optionally its application data. It restores that state, branches it into isolated writable workspaces, creates verified incremental checkpoints, and exposes the workflow through a durable local control-plane API.
+  <strong>CRIU-powered process checkpointing for a production-oriented single Linux host.</strong>
 
-> Status: **v0.1.0 single-host release**. The complete acceptance suite passed on an Ubuntu EC2 host with CRIU 4.2: memory restore, private workspaces, incremental delta restore, service readiness, and verified offline backup.
+  <br /><br />
 
-## Highlights
+  <img src="https://img.shields.io/badge/platform-Linux-FCC624?style=for-the-badge&amp;logo=linux&amp;logoColor=black" alt="Linux" />
+  <img src="https://img.shields.io/badge/runtime-CRIU_4.2-0EA5E9?style=for-the-badge" alt="CRIU 4.2" />
+  <img src="https://img.shields.io/badge/release-v0.1.0-14B8A6?style=for-the-badge" alt="v0.1.0" />
+  <img src="https://img.shields.io/badge/validation-EC2_passed-22C55E?style=for-the-badge" alt="EC2 validation passed" />
+</div>
 
-| Area | What ExecSnap provides |
-| --- | --- |
-| Checkpoints | CRIU dump, restore, verify, branch, diff, history, and audit |
-| Application data | Captured filesystem trees, private workspaces, checkout, diff, and commit |
-| Incremental state | Packed deltas, verified reconstruction, repacking, and benchmarks |
-| Control plane | Authenticated loopback API, SQLite operation ledger, serialized worker, idempotency keys, metrics |
-| Safety | Content hashes, `fsck`, dry-run lifecycle commands, dependency checks, and verified backup/restore |
-| Operations | Systemd service, Nginx TLS template, daily backup timer, Linux CI, and privileged CRIU acceptance workflow |
+<br />
 
-## Proven on the target EC2 host
+## What is ExecSnap?
 
-- CRIU 4.2 prerequisite and kernel checks passed.
-- In-memory token survived restore; the process counter rewound and resumed.
-- Captured filesystem state survived checkout and restore.
-- Two restored branches shared checkpoint memory but wrote to independent private workspaces.
-- Packed incremental delta restore reached first fresh write in **227 ms median** across three samples.
-- Systemd service, API readiness, store audit, and offline backup timer passed.
+ExecSnap captures a live Linux process, including its in-memory state, then lets you restore or branch that state later. It pairs CRIU images with content-addressed storage, independent writable workspaces, incremental checkpoints, a durable control-plane API, and verified backup/recovery tooling.
 
-## Architecture
+```text
+RUNNING PROCESS  →  CHECKPOINT  →  BRANCH  →  RESTORE  →  CONTINUE EXECUTION
+```
+
+## Why it matters
+
+| ⚡ Resume state | 🌿 Branch safely | 🛡️ Recover confidently |
+| --- | --- | --- |
+| Restore a process from a known memory snapshot. | Create multiple experiments from one baseline. | Verify every object, audit the store, and create offline backups. |
+
+## Production validation
+
+> **Validated on Ubuntu EC2 with CRIU 4.2.**
+
+| Check | Result |
+| --- | :---: |
+| CRIU and kernel prerequisite check | ✅ Passed |
+| Memory token persisted across restore | ✅ Passed |
+| Counter rewound and process resumed | ✅ Passed |
+| Filesystem checkout preserved | ✅ Passed |
+| Independent writable branch workspaces | ✅ Passed |
+| Packed incremental delta restore | ✅ Passed |
+| Median restore → first fresh write | **227 ms** |
+| Systemd service, health, readiness, metrics, backup timer | ✅ Passed |
+
+## The stack
 
 ```mermaid
-flowchart TD
-    Client["CLI or authenticated API client"] --> Service["ExecSnap control plane"]
-    Service --> Ledger["SQLite operation ledger"]
-    Service --> Engine["CRIU checkpoint engine"]
-    Engine --> Store["Content-addressed snapshot store"]
-    Engine --> Runtime["Linux process / CRIU"]
-    Store --> Backup["Verified offline backup"]
+flowchart LR
+    A["CLI / API Client"] --> B["ExecSnap Service"]
+    B --> C["SQLite Ledger"]
+    B --> D["CRIU Engine"]
+    D --> E["Content-Addressed Store"]
+    D --> F["Linux Process"]
+    E --> G["Verified Offline Backup"]
 ```
 
-## Requirements
+## Core capabilities
 
-- Linux with CRIU installed
-- Python 3.10+
-- Privileges sufficient for CRIU dump and restore
-- Dedicated host or VM for production use
-
-Check the target host first:
-
-```bash
-sudo python3 execsnap.py doctor
+```text
+┌─────────────────────┬─────────────────────────────────────────────────────┐
+│ Checkpoint engine   │ dump · restore · branch · diff · inspect · history  │
+├─────────────────────┼─────────────────────────────────────────────────────┤
+│ Data workspaces     │ capture · checkout · private write copies · commit  │
+├─────────────────────┼─────────────────────────────────────────────────────┤
+│ Incremental state   │ packed deltas · verify · repack · benchmark         │
+├─────────────────────┼─────────────────────────────────────────────────────┤
+│ Control plane       │ API · SQLite ledger · idempotency · metrics          │
+├─────────────────────┼─────────────────────────────────────────────────────┤
+│ Operations          │ systemd · TLS proxy template · backup · recovery     │
+└─────────────────────┴─────────────────────────────────────────────────────┘
 ```
 
-## Quick start
+## 60-second workflow
 
 ```bash
-# Start a CRIU-compatible managed workload.
+# 1. Start a checkpointable workload.
 python3 execsnap.py run --checkpointable demo -- \
   python3 examples/memory_worker.py /tmp/state.json
 
-# Create, verify, branch, and restore a checkpoint.
+# 2. Capture and verify its state.
 python3 execsnap.py checkpoint-run demo base
 python3 execsnap.py verify base
+
+# 3. Create a new branch and restore it.
 python3 execsnap.py branch base experiment
 python3 execsnap.py restore experiment
 ```
 
-Stop the original workload before restoring when ports, PIDs, or other host resources would conflict with the restored process.
-
-## Private workspaces
-
-Capture application data along with a snapshot, then prepare a writable branch:
+## Branch with private application data
 
 ```bash
+# Capture data with a checkpoint.
 python3 execsnap.py checkpoint <PID> base --files /srv/my-app/data
+
+# Give a branch its own writable data tree.
 python3 execsnap.py workspace base branch-a
 python3 execsnap.py branch-run base branch-a --workspace branch-a
 ```
 
-Each workspace is private. Filesystems with reflink support use copy-on-write clones; other filesystems use verified private copies.
+ExecSnap uses filesystem reflinks when available; otherwise it creates safe private copies. The source checkpoint stays unchanged.
 
 ## Incremental checkpoints
 
 ```bash
-python3 execsnap.py checkpoint-branch branch-a generation-2-delta --incremental
-python3 execsnap.py verify-delta generation-2-delta
-python3 execsnap.py restore-delta generation-2-delta
+python3 execsnap.py checkpoint-branch branch-a release-2 --incremental
+python3 execsnap.py verify-delta release-2
+python3 execsnap.py restore-delta release-2
 
-python3 execsnap.py repack-delta generation-2-delta generation-2-packed
-python3 execsnap.py benchmark-delta generation-2-delta --compare generation-2-packed --runs 6
+# Compare packed layout performance.
+python3 execsnap.py repack-delta release-2 release-2-packed
+python3 execsnap.py benchmark-delta release-2 --compare release-2-packed --runs 6
 ```
 
-## Single-host control plane
+## Control plane
 
-`execsnap_service.py` provides a loopback-only HTTP API with durable asynchronous operations.
+The service is loopback-only by design and has a durable SQLite operation ledger.
 
-| Endpoint | Access | Purpose |
-| --- | --- | --- |
-| `GET /healthz` | Local load balancer | Process health |
-| `GET /readyz` | Bearer token | CRIU and writable-store readiness |
-| `GET /metrics` | Bearer token | Prometheus operation and storage metrics |
-| `POST /v1/operations` | Bearer token | Submit an operation |
-| `GET /v1/operations/<id>` | Bearer token | Poll result and lifecycle state |
+| Endpoint | What it does |
+| --- | --- |
+| `GET /healthz` | Local process health |
+| `GET /readyz` | Authenticated CRIU + store readiness |
+| `GET /metrics` | Authenticated Prometheus metrics |
+| `POST /v1/operations` | Submit checkpoint, restore, branch, stop, verify, or audit work |
+| `GET /v1/operations/<id>` | Poll the durable operation state |
 
-Supported operations include `checkpoint`, `restore`, `branch`, `stop`, `verify`, `fsck`, and `prune_operations`. Send an `Idempotency-Key` header with mutating requests so a retry cannot submit duplicate work.
+Use an `Idempotency-Key` header on mutations: retrying a request will return the original operation rather than running it twice.
 
-## Deploy on a Linux host
-
-The complete deployment and incident-response runbook is in [deploy/OPERATIONS.md](deploy/OPERATIONS.md).
+## Deploy it
 
 ```bash
+# On a dedicated Linux CRIU host.
 sudo mkdir -p /opt/execsnap
 sudo cp -a ~/execsnap/. /opt/execsnap/
 
@@ -119,57 +141,47 @@ sudo sh -c 'umask 077; openssl rand -hex 32 > /etc/execsnap/api.token'
 sudo cp /opt/execsnap/deploy/execsnap.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now execsnap
+
+# Full host acceptance test.
 sudo bash /opt/execsnap/deploy/validate_host.sh --full
 ```
 
-The service stays loopback-only. Use [deploy/nginx-execsnap.conf.example](deploy/nginx-execsnap.conf.example) to add TLS, rate limiting, and optional mutual TLS before exposing remote access.
+For the full production guide—TLS, Nginx, backup schedules, restore drills, monitoring, and incident response—read [deploy/OPERATIONS.md](deploy/OPERATIONS.md).
 
-## Backup and recovery
-
-Create a verified offline backup while the service is stopped:
+## Safety built in
 
 ```bash
-sudo EXECSNAP_STORE=/var/lib/execsnap \
-  python3 backup_store.py /srv/execsnap-backups/execsnap-$(date +%F).tar.gz
-```
-
-Restore only into a new path, then audit it:
-
-```bash
-sudo python3 restore_backup.py /srv/execsnap-backups/execsnap-2026-11-21.tar.gz \
-  /var/lib/execsnap-restored
-sudo EXECSNAP_STORE=/var/lib/execsnap-restored python3 execsnap.py fsck
-```
-
-Install `execsnap-backup.service` and `execsnap-backup.timer` for daily scheduled offline backups; see the operations runbook for the exact commands.
-
-## Snapshot lifecycle
-
-Lifecycle operations are dry-run by default:
-
-```bash
+# Dry-run first. Add --apply only after reviewing the plan.
 python3 execsnap.py delete-snapshot obsolete-release
-python3 execsnap.py delete-snapshot obsolete-release --apply
 python3 execsnap.py gc
-python3 execsnap.py gc --apply
 ```
 
-ExecSnap blocks deletion when branch or delta dependencies exist. Garbage collection removes only verified unreferenced immutable objects and refuses to run if `fsck` reports errors.
+- `fsck` verifies content-addressed objects and references.
+- Snapshot deletion is blocked when branch or delta dependencies exist.
+- Garbage collection refuses to run on an unhealthy store.
+- Offline backups include a file-hash manifest; restore validates it before publishing a recovered store.
 
-## Development
+## Develop and test
 
 ```bash
+# Portable suite.
 python3 -m unittest discover -s tests
 
-# On a privileged Linux CRIU host.
+# Real CRIU validation on a privileged Linux host.
 sudo python3 tests/linux_smoke.py
 sudo python3 tests/linux_workspace_smoke.py --ready-runs 3
 ```
 
-The repository includes Linux CI across Python 3.10–3.12, a manually triggered privileged CRIU workflow, and a release package build workflow.
+The repository includes Linux CI, a manually triggered privileged CRIU workflow, and a version-tag release build workflow.
 
-## Boundaries
+## Important boundaries
 
-ExecSnap targets one dedicated Linux host. CRIU compatibility is workload- and kernel-dependent: some processes, sockets, namespaces, and open file descriptors cannot be restored on every host. CRIU images may contain credentials and process memory, so protect the store, token, backups, and reverse-proxy boundary.
+ExecSnap targets **one dedicated Linux host**. CRIU support is workload- and kernel-dependent: some sockets, namespaces, open descriptors, and process types cannot be restored universally. Snapshot images can contain application memory and credentials—protect the store, API token, backups, and reverse-proxy boundary.
 
-Multi-server storage and remote restore are the next planned architecture phase, intentionally outside the v0.1.0 single-host release.
+Multi-server storage and remote restore are the next planned phase.
+
+---
+
+<div align="center">
+  <strong>Checkpoint bold. Branch safely. Restore with confidence.</strong>
+</div>
