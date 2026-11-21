@@ -1,0 +1,20 @@
+[Unit]
+Description=ExecSnap single-host checkpoint control plane
+After=network.target
+
+[Service]
+Type=simple
+User=execsnap
+Group=execsnap
+Environment=EXECSNAP_STORE=/var/lib/execsnap
+Environment=EXECSNAP_TOKEN_FILE=/etc/execsnap/api.token
+ExecStart=/usr/local/bin/python3 /opt/execsnap/execsnap_service.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ReadWritePaths=/var/lib/execsnap
+
+[Install]
+WantedBy=multi-user.target
