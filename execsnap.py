@@ -612,6 +612,29 @@ def verify(args):
     print(f"verified {args.name} {key}")
 
 
+def history(args):
+    """Read the lineage of a named reference, newest first."""
+    entries = []
+    seen = set()
+    name = args.name
+    while name is not None:
+        if name in seen:
+            raise ValueError(f"cycle in snapshot history at {name}")
+        seen.add(name)
+        try:
+            ref = read_ref(name)
+        except FileNotFoundError:
+            child = f" (parent of {entries[-1]['name']})" if entries else ""
+            raise ValueError(f"missing snapshot reference {name}{child}") from None
+        parent = ref.get("branched_from")
+        if parent is not None and not isinstance(parent, str):
+            raise ValueError(f"invalid parent in snapshot reference {name}")
+        entries.append({"name": name, "parent": parent, "object": ref["object"],
+                        "files_object": ref.get("files_object")})
+        name = parent
+    print(json.dumps(entries, indent=2))
+
+
 def inspect_snapshot(args):
     data = read_ref(args.name)
     obj = ROOT / "objects" / data["object"]
@@ -772,6 +795,7 @@ def main():
     p = sub.add_parser("verify"); p.add_argument("name"); p.set_defaults(fn=verify)
     p = sub.add_parser("doctor"); p.set_defaults(fn=doctor)
     p = sub.add_parser("inspect"); p.add_argument("name"); p.set_defaults(fn=inspect_snapshot)
+    p = sub.add_parser("history", help="show snapshot ancestry, newest first"); p.add_argument("name"); p.set_defaults(fn=history)
     p = sub.add_parser("fsck"); p.set_defaults(fn=fsck)
     p = sub.add_parser("checkout"); p.add_argument("name"); p.add_argument("destination"); p.set_defaults(fn=checkout)
     p = sub.add_parser("workspace"); p.add_argument("source"); p.add_argument("name"); p.set_defaults(fn=workspace)
