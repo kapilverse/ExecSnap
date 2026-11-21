@@ -3,10 +3,12 @@
 Retains a private store for diagnostics. Processes stop at exit or after 90 s.
 """
 import json
+import argparse
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import statistics
 import sys
 import tempfile
 import time
@@ -27,7 +29,53 @@ def wait_state(path, mode, timeout=12):
     raise RuntimeError(f"worker did not write {mode} at {path}")
 
 
+def time_direct_restore(store, env, delta, baseline, branches):
+    """Measure from before spawning the CLI to observing a new atomic report."""
+    ops = store / "operations"
+    existing = set(ops.glob("restore-delta-*"))
+    direct = None
+    elapsed = None
+    start = time.perf_counter_ns()
+    with subprocess.Popen([sys.executable, str(PROJECT / "execsnap.py"),
+                           "restore-delta", delta], env=env) as cli_process:
+        try:
+            while time.perf_counter_ns() - start < 60_000_000_000:
+                if cli_process.poll() not in (None, 0):
+                    raise RuntimeError(f"restore-delta failed: {cli_process.returncode}")
+                if direct is None:
+                    fresh = set(ops.glob("restore-delta-*")) - existing
+                    if fresh:
+                        direct, = fresh  # This test owns its temporary store.
+                if direct is not None:
+                    try:
+                        state = json.loads((direct / "files/state.json").read_text())
+                    except (FileNotFoundError, json.JSONDecodeError):
+                        state = {}
+                    if (state.get("token") == baseline["token"] and
+                            state.get("mode") == baseline["mode"] and
+                            state.get("counter", 0) > baseline["counter"]):
+                        elapsed = (time.perf_counter_ns() - start) / 1e6
+                        break
+                time.sleep(0.002)
+            if elapsed is None:
+                raise RuntimeError("timed out waiting for a fresh restored worker write")
+            if cli_process.wait(timeout=15) != 0:
+                raise RuntimeError("restore command failed after worker wrote state")
+        finally:
+            if cli_process.poll() is None:
+                cli_process.terminate()
+            if direct is not None and (direct / "pid").is_file():
+                pid = int((direct / "pid").read_text())
+                branches.append(("direct", pid, os.readlink(f"/proc/{pid}/ns/pid")))
+    return direct, elapsed
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ready-runs", type=int, default=3)
+    args = parser.parse_args()
+    if args.ready_runs < 1:
+        parser.error("--ready-runs must be positive")
     if sys.platform != "linux" or os.geteuid() != 0:
         raise SystemExit("Run as root on Linux")
     for binary in ("criu", "criu-ns", "nsenter", "mount"):
@@ -76,10 +124,20 @@ def main():
         before = json.loads(b_path.read_text())["counter"]
         cli("checkpoint-branch", "a", "generation-2-delta", "--incremental")
         cli("verify-delta", "generation-2-delta")
-        cli("restore-delta", "generation-2-delta")
-        direct, = (store / "operations").glob("restore-delta-*")
-        pid = int((direct / "pid").read_text())
-        branches.append(("direct", pid, os.readlink(f"/proc/{pid}/ns/pid")))
+        cli("expand-checkpoint", "generation-2-delta", "generation-2")
+        revision = json.loads((store / "refs/generation-2").read_text())
+        baseline = json.loads((store / "files" / revision["files_object"] / "state.json").read_text())
+        samples = []
+        for index in range(args.ready_runs):
+            direct, elapsed = time_direct_restore(store, env, "generation-2-delta", baseline, branches)
+            samples.append(elapsed)
+            if index + 1 < args.ready_runs:
+                _, pid, namespace = branches[-1]
+                if os.readlink(f"/proc/{pid}/ns/pid") == namespace:
+                    os.kill(pid, 15)
+        print(json.dumps({"restore_to_fresh_write_ms": samples,
+                          "median_restore_to_fresh_write_ms": statistics.median(samples),
+                          "observer_poll_interval_ms": 2}), flush=True)
         captured_direct = wait_state(direct / "files/state.json", "a")
         (direct / "files/mode.txt").write_text("direct\n")
         direct_state = wait_state(direct / "files/state.json", "direct")
@@ -88,7 +146,6 @@ def main():
         if (data / "state.json").exists() or (a_path.parent / "mode.txt").read_text().strip() != "a":
             raise RuntimeError("direct delta restore leaked workspace writes")
         print("PASS: direct delta restore resumed in its own writable workspace")
-        cli("expand-checkpoint", "generation-2-delta", "generation-2")
         cli("verify", "generation-2")
         cli("workspace", "generation-2", "c")
         child = store / "workspaces/c/data"
