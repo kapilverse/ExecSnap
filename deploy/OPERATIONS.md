@@ -53,6 +53,26 @@ sudo /opt/execsnap/deploy/validate_host.sh --full
   store.
 - Use `prune_operations` dry-run first; only then submit it with `apply: true`.
 
+## Daily offline backup timer
+
+The included timer stops the service only for the duration of a verified backup
+and starts it again through an exit trap, including after a backup failure.
+Archives are timestamped in `/srv/execsnap-backups` by default. Put that path
+on a separate encrypted volume or mounted backup disk for real disaster
+recovery; edit `EXECSNAP_BACKUP_DIR` in the service unit if needed.
+
+```bash
+sudo cp /opt/execsnap/deploy/execsnap-backup.service /etc/systemd/system/
+sudo cp /opt/execsnap/deploy/execsnap-backup.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now execsnap-backup.timer
+sudo systemctl list-timers execsnap-backup.timer
+
+# Optional: run and inspect one backup immediately.
+sudo systemctl start execsnap-backup.service
+sudo journalctl -u execsnap-backup.service -n 40 --no-pager
+```
+
 ## Incident response
 
 If readiness fails, stop new checkpoint/restore requests, preserve
