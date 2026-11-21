@@ -270,6 +270,27 @@ def delta_parent(name):
     return ref, images, files
 
 
+def check_delta(name):
+    import zipfile
+    import zlib
+    snapshot_path(name)
+    archive = ROOT / "deltas" / (name + ".zip")
+    if archive.is_symlink() or not archive.is_file():
+        raise ValueError(f"expected a regular delta archive: {archive}")
+    try:
+        with tempfile.TemporaryDirectory(prefix="execsnap-verify-") as temporary:
+            meta, _, _ = reconstruct_checkpoint(name, Path(temporary))
+    except (zipfile.BadZipFile, KeyError, IndexError, TypeError, AttributeError,
+            OverflowError, EOFError, zlib.error, RuntimeError) as exc:
+        raise ValueError(f"invalid delta archive {name}: {exc}") from exc
+    return {"parent": meta["branched_from"], "object": meta["object"],
+            "files_object": meta["files_object"], "archive_bytes": archive.stat().st_size}
+
+
+def verify_delta(args):
+    print(json.dumps(check_delta(args.delta), indent=2))
+
+
 def save_delta(name, parent, images, files, metadata):
     import zipfile
     from incremental import write_delta
@@ -784,7 +805,14 @@ def audit_store():
             file_refs.add(key)
             if key not in files:
                 errors.append({"reference": name, "error": "filesystem object is missing", "filesystem_object": key})
-    return {"ok": not errors, "references": references, "objects": objects,
+    deltas = {}
+    for archive in sorted((ROOT / "deltas").glob("*.zip")):
+        try:
+            deltas[archive.stem] = {"status": "valid", **check_delta(archive.stem)}
+        except (OSError, ValueError) as exc:
+            deltas[archive.stem] = {"status": "invalid"}
+            errors.append({"delta": archive.stem, "error": str(exc)})
+    return {"ok": not errors, "references": references, "objects": objects, "deltas": deltas,
             "unreferenced_objects": sorted(set(objects) - set(references.values())),
             "filesystem_objects": files, "unreferenced_filesystem_objects": sorted(set(files) - file_refs), "errors": errors}
 
@@ -883,6 +911,7 @@ def main():
     p = sub.add_parser("checkpoint-run"); p.add_argument("run"); p.add_argument("name"); p.add_argument("--files", help="directory to capture separately"); p.set_defaults(fn=checkpoint_run)
     p = sub.add_parser("checkpoint-branch"); p.add_argument("run"); p.add_argument("name"); p.add_argument("--incremental", action="store_true"); p.set_defaults(fn=checkpoint_branch)
     p = sub.add_parser("expand-checkpoint"); p.add_argument("delta"); p.add_argument("name"); p.set_defaults(fn=expand_checkpoint)
+    p = sub.add_parser("verify-delta", help="reconstruct and verify one incremental archive"); p.add_argument("delta"); p.set_defaults(fn=verify_delta)
     p = sub.add_parser("restore-delta", help="restore a delta with a private copy of its captured files")
     p.add_argument("delta"); p.set_defaults(fn=restore_delta)
     p = sub.add_parser("restore"); p.add_argument("name"); p.add_argument("--sandbox", action="store_true", help="restore into a new PID and mount namespace"); p.set_defaults(fn=restore)

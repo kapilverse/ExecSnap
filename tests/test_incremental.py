@@ -47,7 +47,17 @@ class IncrementalTests(unittest.TestCase):
                 second_files, _ = launch.call_args.args[-1]
                 self.assertFalse((second_files / "local-edit").exists())
             self.assertFalse((execsnap.ROOT / "objects" / key).exists())
+            (execsnap.ROOT / "deltas/broken.zip").write_bytes(b"truncated")
+            report = execsnap.audit_store()
+            self.assertFalse(report["ok"])
+            self.assertEqual(report["deltas"]["delta"]["object"], key)
+            self.assertEqual(report["deltas"]["broken"]["status"], "invalid")
+            self.assertEqual([entry["delta"] for entry in report["errors"]], ["broken"])
+            self.assertFalse((execsnap.ROOT / "objects" / key).exists())
             execsnap.expand_checkpoint(SimpleNamespace(delta="delta", name="restored"))
             self.assertEqual(execsnap.read_ref("restored"), meta)
             self.assertEqual((execsnap.ROOT/"objects"/key/"pages-1.img").read_bytes(), updated)
             self.assertEqual([p.name for p in execsnap.files_object(meta).iterdir()], ["empty"])
+            (execsnap.ROOT / "refs/base").unlink()
+            with self.assertRaises(FileNotFoundError):
+                execsnap.check_delta("delta")

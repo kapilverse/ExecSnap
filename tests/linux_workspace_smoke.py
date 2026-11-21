@@ -75,6 +75,7 @@ def main():
         b_path = store / "workspaces/b/data/state.json"
         before = json.loads(b_path.read_text())["counter"]
         cli("checkpoint-branch", "a", "generation-2-delta", "--incremental")
+        cli("verify-delta", "generation-2-delta")
         cli("restore-delta", "generation-2-delta")
         direct, = (store / "operations").glob("restore-delta-*")
         pid = int((direct / "pid").read_text())
