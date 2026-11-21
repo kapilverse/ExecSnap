@@ -919,6 +919,66 @@ def audit_store():
             "filesystem_objects": files, "unreferenced_filesystem_objects": sorted(set(files) - file_refs), "errors": errors}
 
 
+def snapshot_dependents(name):
+    """References and incremental archives that make a snapshot non-deletable."""
+    snapshot_path(name)
+    dependents = []
+    refs = ROOT / "refs"
+    for ref in sorted(refs.iterdir()) if refs.exists() else []:
+        if ref.is_file() and not ref.is_symlink() and ref.name != name:
+            if read_ref(ref.name).get("branched_from") == name:
+                dependents.append({"kind": "snapshot", "name": ref.name})
+    import zipfile
+    for archive in sorted((ROOT / "deltas").glob("*.zip")):
+        try:
+            if archive.is_symlink() or not archive.is_file():
+                raise ValueError("not a regular file")
+            with zipfile.ZipFile(archive) as source:
+                header = json.loads(source.read("header"))
+            if header.get("parent") == name:
+                dependents.append({"kind": "delta", "name": archive.stem})
+        except (OSError, zipfile.BadZipFile, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise ValueError(f"cannot safely delete while delta archive {archive.name} is unreadable: {exc}") from exc
+    return dependents
+
+
+def delete_snapshot(args):
+    ref = snapshot_path(args.name)
+    if not ref.is_file() or ref.is_symlink():
+        raise FileNotFoundError(f"snapshot does not exist: {args.name}")
+    dependents = snapshot_dependents(args.name)
+    plan = {"snapshot": args.name, "dependent_count": len(dependents), "dependents": dependents,
+            "deleted": False}
+    if dependents:
+        print(json.dumps(plan, indent=2))
+        raise ValueError("snapshot has dependent branches or incremental deltas")
+    if not getattr(args, "apply", False):
+        print(json.dumps(plan, indent=2))
+        return
+    ref.unlink()
+    plan["deleted"] = True
+    print(json.dumps(plan, indent=2))
+
+
+def garbage_collect(args):
+    """Delete only valid immutable objects no live reference can reach."""
+    report = audit_store()
+    if not report["ok"]:
+        raise RuntimeError("refusing garbage collection while fsck reports errors")
+    objects = report["unreferenced_objects"]
+    files = report["unreferenced_filesystem_objects"]
+    plan = {"objects": objects, "filesystem_objects": files, "deleted": False}
+    if not getattr(args, "apply", False):
+        print(json.dumps(plan, indent=2))
+        return
+    for key in objects:
+        shutil.rmtree(ROOT / "objects" / key)
+    for key in files:
+        shutil.rmtree(ROOT / "files" / key)
+    plan["deleted"] = True
+    print(json.dumps(plan, indent=2))
+
+
 def workspace_base(name):
     snapshot_path(name)
     directory = ROOT / "workspaces" / name
@@ -1040,6 +1100,10 @@ def main():
     p = sub.add_parser("inspect"); p.add_argument("name"); p.set_defaults(fn=inspect_snapshot)
     p = sub.add_parser("history", help="show snapshot ancestry, newest first"); p.add_argument("name"); p.set_defaults(fn=history)
     p = sub.add_parser("fsck"); p.set_defaults(fn=fsck)
+    p = sub.add_parser("delete-snapshot", help="remove an unreferenced snapshot name; dry run by default")
+    p.add_argument("name"); p.add_argument("--apply", action="store_true"); p.set_defaults(fn=delete_snapshot)
+    p = sub.add_parser("gc", help="remove valid unreferenced immutable objects; dry run by default")
+    p.add_argument("--apply", action="store_true"); p.set_defaults(fn=garbage_collect)
     p = sub.add_parser("checkout"); p.add_argument("name"); p.add_argument("destination"); p.set_defaults(fn=checkout)
     p = sub.add_parser("workspace"); p.add_argument("source"); p.add_argument("name"); p.set_defaults(fn=workspace)
     p = sub.add_parser("workspace-diff"); p.add_argument("name"); p.set_defaults(fn=workspace_diff)
