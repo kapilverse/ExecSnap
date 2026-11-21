@@ -26,6 +26,8 @@ python3 execsnap.py branch base experiment
 python3 execsnap.py diff base experiment
 python3 execsnap.py verify base
 python3 execsnap.py restore experiment
+python3 execsnap.py status
+python3 execsnap.py stop demo
 ```
 
 Run store tests with `python3 -m unittest discover -s tests`. Restore checks snapshot integrity before invoking CRIU.
@@ -45,3 +47,5 @@ It creates its own finite worker, checkpoints memory, lets the original advance,
 `run --isolated NAME -- COMMAND` uses Linux `unshare` to create mount, PID, and network namespaces and a private `/proc`. It is a sandbox mode: on the current EC2/CRIU configuration, nested PID namespaces cannot be checkpointed. The network namespace starts disconnected. Root launches avoid a user namespace because hardened cloud images commonly disable unprivileged user namespaces.
 
 `run --checkpointable NAME -- COMMAND` is the CRIU-compatible execution mode. It records the workload PID and works with `checkpoint-run NAME SNAPSHOT`; it intentionally does not create a nested PID namespace. Cgroup limits can be requested with `--memory-max`, `--pids-max`, and `--cpu-max`, and require a writable cgroup v2 hierarchy (normally root). This mode is the supported path for the end-to-end run, checkpoint, restore, and branch workflow.
+
+`restore NAME --sandbox` restores an image inside a fresh PID and mount namespace, avoiding host PID collisions. `branch-run SOURCE NAME` uses that sandboxed restore path and records the returned host PID as a managed run. This is the basis for concurrent branches; it is Linux/CRIU dependent and must be validated on the target kernel. `status` reports recorded runs, and `stop NAME` sends `SIGTERM` only to that run's recorded workload PID.
