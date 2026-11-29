@@ -97,7 +97,7 @@ Preserve the coordinator database, including SQLite WAL state, and each agent's 
 
 The coordinator runs as one service with a local SQLite database. Nodes are trusted privileged Linux hosts. Placement uses per-node execution slots and labels. Checkpoints are provisioned onto nodes through the Phase 6 import workflow. Keep executable paths, dependencies and application data paths compatible with that checkpoint.
 
-Node execution currently uses the single-process migration profile. Consistent checkpoint sets for this execution profile are described in PHASE8.md. Coordinated distributed rollback, Kubernetes scheduling and coordinator high availability remain later roadmap work.
+Node execution currently uses the single-process migration profile. Consistent checkpoint sets are described in PHASE8.md, group recovery in PHASE9.md, and Kubernetes request/deployment integration in PHASE10.md. Coordinator high availability remains later roadmap work.
 
 ## Verification
 
