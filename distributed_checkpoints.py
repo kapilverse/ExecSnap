@@ -169,10 +169,13 @@ class CheckpointSets:
                 if member["set_state"] == "freezing":
                     raise Conflict("capture started before the global freeze barrier")
                 value = report.get("artifact")
-                if (not isinstance(value, dict) or set(value) != {"snapshot", "object", "files_object"}
+                if (not isinstance(value, dict) or not {"snapshot", "object", "files_object"} <= set(value)
+                        or set(value) - {"snapshot", "object", "files_object", "identity"}
                         or value["snapshot"] != member["snapshot"]):
                     raise ValueError("invalid checkpoint artifact")
                 identifier(value["object"])
+                if "identity" in value:
+                    identifier(value["identity"])
                 from execsnap import valid_files_key
                 if not valid_files_key(value["files_object"]):
                     raise ValueError("invalid checkpoint filesystem identity")
