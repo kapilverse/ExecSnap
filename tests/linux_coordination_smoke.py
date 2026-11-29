@@ -38,6 +38,7 @@ def wait_for(action, predicate=lambda value: bool(value), timeout=30):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint-test", action="store_true")
     parser.add_argument("--remote-node")
     parser.add_argument("--remote-project")
     args = parser.parse_args()
@@ -79,8 +80,9 @@ def main():
         return subprocess.check_output([sys.executable, str(PROJECT / "execsnap.py"), *arguments],
                                        env=dict(os.environ, EXECSNAP_STORE=str(store)), text=True, timeout=90)
 
+    lease_seconds = 10 if args.checkpoint_test else 6
     command = [sys.executable, str(PROJECT / "coordinator_api.py"), "--database", str(root / "cluster.db"),
-               "--token-file", str(root / "admin.token"), "--port", str(port), "--lease-seconds", "6"]
+               "--token-file", str(root / "admin.token"), "--port", str(port), "--lease-seconds", str(lease_seconds)]
     coordinator = spawn(command, "coordinator")
     source = None
     try:
@@ -90,14 +92,19 @@ def main():
                                                 "capacity": 1, "labels": {"zone": node}})
         data = root / "data"
         data.mkdir()
-        worker = """import json,secrets,sys,time
+        worker = """import json,os,secrets,sys,time
 from pathlib import Path
-token=secrets.token_hex(16); root=Path(sys.argv[1])
+token=secrets.token_hex(16); root=Path(sys.argv[1]); channels=None
 for counter in range(1800):
+    if (root/'unsupported').exists() and channels is None:
+        channels=os.pipe()
+    if not (root/'unsupported').exists() and channels is not None:
+        os.close(channels[0]); os.close(channels[1]); channels=None
+    held=(root/'hold').exists()
     pending=root/'state.tmp'
-    pending.write_text(json.dumps({'token':token,'counter':counter}))
+    pending.write_text(json.dumps({'token':token,'counter':counter,'external':channels is not None,'held':held}))
     pending.replace(root/'state.json')
-    time.sleep(.1)
+    time.sleep(1 if held else .1)
 """
         source = subprocess.Popen([sys.executable, "-c", worker, str(data)], cwd="/",
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -161,6 +168,55 @@ for counter in range(1800):
         for job, node, run in ((a, "a", "run-a"), (b, "b", "run-b")):
             wait_for(lambda: job_state(job), lambda item: item["state"] == "running")
             assert state(node, run)["token"] == before["token"]
+        if args.checkpoint_test:
+            def control(node, run, filename, present):
+                path = Path(runtime(node, run)["workspace_path"]) / filename
+                if node == "b" and args.remote_node:
+                    remote_python("from pathlib import Path; import sys; p=Path(sys.argv[1]); "
+                                  "p.write_text('1') if sys.argv[2]=='1' else p.unlink(missing_ok=True)",
+                                  path, "1" if present else "0")
+                elif present:
+                    path.write_text("1")
+                else:
+                    path.unlink(missing_ok=True)
+
+            for node, run in (("a", "run-a"), ("b", "run-b")):
+                control(node, run, "hold", True)
+                wait_for(lambda n=node, r=run: state(n, r), lambda item: item["held"])
+            request = {"name": "consistent", "jobs": [a, b], "key": "consistent", "timeout": 60}
+            group = client.request("POST", "/v1/checkpoints", request)
+            assert client.request("POST", "/v1/checkpoints", request)["id"] == group["id"]
+            checkpoint = wait_for(lambda: client.request("GET", "/v1/checkpoints/" + group["id"]),
+                                  lambda item: item["state"] == "committed" and item["released"], timeout=65)
+            assert len(checkpoint["manifest"]["participants"]) == 2
+            for member in checkpoint["manifest"]["participants"]:
+                node = member["node"]
+                reference = json.loads(read_node(node, root / node / "refs" / member["snapshot"]))
+                assert reference["object"] == member["object"]
+                assert reference["files_object"] == member["files_object"]
+                saved = json.loads(read_node(node, root / node / "files" / member["files_object"] / "state.json"))
+                assert saved["token"] == before["token"] and saved["held"]
+                pin = json.loads(read_node(node, root / node / "checkpoint_pins" / member["snapshot"]))
+                assert pin["checkpoint"] == group["id"]
+            for node, run in (("a", "run-a"), ("b", "run-b")):
+                control(node, run, "hold", False)
+                value = state(node, run)["counter"]
+                wait_for(lambda n=node, r=run: state(n, r), lambda item: item["counter"] > value)
+
+            # An open pipe is outside the consistency profile. Abort releases the good participant.
+            control("b", "run-b", "unsupported", True)
+            wait_for(lambda: state("b", "run-b"), lambda item: item["external"])
+            rejected = client.request("POST", "/v1/checkpoints",
+                                      {"name": "rejected", "jobs": [a, b], "key": "rejected", "timeout": 30})
+            outcome = wait_for(lambda: client.request("GET", "/v1/checkpoints/" + rejected["id"]),
+                               lambda item: item["state"] == "aborted" and item["released"], timeout=35)
+            assert outcome["manifest"] is None
+            control("b", "run-b", "unsupported", False)
+            for node, run in (("a", "run-a"), ("b", "run-b")):
+                value = state(node, run)["counter"]
+                wait_for(lambda n=node, r=run: state(n, r), lambda item: item["counter"] > value)
+            print("PASS consistent group commit, immutable artifacts, retention pins and unsupported-IPC abort recovery",
+                  flush=True)
         client.request("POST", f"/v1/jobs/{a}/cancel", {})
         wait_for(lambda: job_state(a), lambda item: item["state"] == "cancelled")
         previous = state("b", "run-b")["counter"]
@@ -169,8 +225,8 @@ for counter in range(1800):
         wait_for(lambda: job_state(c), lambda item: item["state"] == "running")
         agents["a"].kill()
         agents["a"].wait(timeout=5)
-        wait_for(lambda: not alive(runtime("a", "run-c")), timeout=10)
-        wait_for(lambda: job_state(c), lambda item: item["state"] == "unknown", timeout=10)
+        wait_for(lambda: not alive(runtime("a", "run-c")), timeout=lease_seconds + 5)
+        wait_for(lambda: job_state(c), lambda item: item["state"] == "unknown", timeout=lease_seconds + 5)
         assert job_state(c)["node"] == "a"
         agents["a"] = spawn([sys.executable, str(PROJECT / "node_agent.py"), "--node", "a",
                               "--coordinator", url, "--token-file", str(root / "a.token"),
@@ -193,13 +249,46 @@ except (FileNotFoundError,ProcessLookupError):
 print(json.dumps(not alive))
 """
                 return json.loads(remote_python(code, args.remote_project, json.dumps(record)))
-            wait_for(remote_stopped, timeout=12)
+            wait_for(remote_stopped, timeout=lease_seconds + 5)
         else:
-            wait_for(lambda: not alive(runtime("b", "run-b")), timeout=10)
+            wait_for(lambda: not alive(runtime("b", "run-b")), timeout=lease_seconds + 5)
         coordinator = spawn(command, "coordinator")
         wait_for(lambda: job_state(b), lambda item: item["state"] == "failed")
         assert client.request("GET", "/v1/nodes")["cluster"] == cluster_id
         assert len(client.request("GET", "/v1/jobs")["jobs"]) == 3
+        if args.checkpoint_test:
+            d, e = submit("run-d", "a"), submit("run-e", "b")
+            for job in (d, e):
+                wait_for(lambda j=job: job_state(j), lambda item: item["state"] == "running")
+
+            def signal_b(signum):
+                if args.remote_node:
+                    remote_python(
+                        "import os,signal,sys; from pathlib import Path; pid=int(Path(sys.argv[1]).read_text()); "
+                        "assert b'node_agent.py' in Path('/proc/'+str(pid)+'/cmdline').read_bytes(); "
+                        "os.kill(pid,int(sys.argv[2]))", root / "agent-b.pid", int(signum))
+                else:
+                    agents["b"].send_signal(signum)
+
+            signal_b(signal.SIGSTOP)
+            try:
+                restart_group = client.request("POST", "/v1/checkpoints",
+                    {"name": "restart-barrier", "jobs": [d, e], "key": "restart-barrier", "timeout": 60})
+                wait_for(lambda: client.request("GET", "/v1/checkpoints/" + restart_group["id"]),
+                         lambda item: any(m["node"] == "a" and m["state"] == "frozen" for m in item["members"]),
+                         timeout=4)
+                coordinator.kill()
+                coordinator.wait(timeout=5)
+                coordinator = spawn(command, "coordinator")
+            finally:
+                signal_b(signal.SIGCONT)
+            recovered = wait_for(lambda: client.request("GET", "/v1/checkpoints/" + restart_group["id"]),
+                                 lambda item: item["state"] == "committed" and item["released"], timeout=65)
+            assert recovered["manifest"]["checkpoint"] == restart_group["id"]
+            for job in (d, e):
+                client.request("POST", f"/v1/jobs/{job}/cancel", {})
+                wait_for(lambda j=job: job_state(j), lambda item: item["state"] == "cancelled")
+            print("PASS coordinator restart during a partially frozen barrier", flush=True)
         print("PASS native scheduling, independent cancellation, agent-loss fencing, restart and coordinator-outage fencing",
               "across two SSH-connected hosts" if args.remote_node else "on two local agents")
     finally:
