@@ -114,7 +114,13 @@ def artifact(engine, journal):
             or json.loads((images / "execsnap-group.json").read_text()) != expected):
         raise ValueError("checkpoint artifact integrity or barrier proof failed")
     engine.files_object(ref)
-    return {"snapshot": journal["snapshot"], "object": ref["object"], "files_object": ref["files_object"]}
+    from coordination import snapshot_identity
+    result = {"snapshot": journal["snapshot"], "object": ref["object"], "files_object": ref["files_object"]}
+    # Older Phase 8 captures remain usable as checkpoints; Phase 9 requires a
+    # newly captured compatibility identity rather than inventing one for them.
+    if ref.get('migration_profile') and (not journal.get('artifact') or 'identity' in journal['artifact']):
+        result['identity'] = snapshot_identity(ref)
+    return result
 
 
 def capture(engine, path):
