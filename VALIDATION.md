@@ -243,3 +243,74 @@ failure cannot undo external side effects. Older Phase 8 sets need a new capture
 to obtain recovery compatibility identities. Kubernetes integration, high
 availability and production hardening remain later phases. The standalone
 Phase 3 native acceptance remains deferred.
+
+## Phase 10 Kubernetes integration — 2026-11-29
+
+The Kubernetes acceptance passed on a disposable kind 0.33.0 cluster using
+Kubernetes/kubectl 1.35.0 and Docker Engine 29.1.3 in Ubuntu 24.04/WSL2. The
+single kind control-plane node, coordinator and controller used real Kubernetes
+API admission, RBAC, projected credentials, TLS, a provisioned PVC and status
+subresources. The control-plane image runs as UID/GID 10001 with a read-only
+root filesystem and no added capabilities.
+
+```bash
+docker build -f deploy/kubernetes/Dockerfile -t execsnap:phase10 .
+export KUBECONFIG=/var/tmp/execsnap-phase10.kubeconfig
+kind create cluster --name execsnap-phase10 --image kindest/node:v1.35.0 --kubeconfig "$KUBECONFIG"
+kind load docker-image execsnap:phase10 --name execsnap-phase10
+python3 tests/linux_kubernetes_smoke.py --context kind-execsnap-phase10
+sudo -E python3 tests/linux_kubernetes_smoke.py --context kind-execsnap-phase10 --native
+python3 -m unittest discover -s tests -q
+kind delete cluster --name execsnap-phase10
+```
+
+The default smoke uses simulated node reports and explicitly records that it did
+not execute CRIU. Native mode also passed, using two real host Linux agents with
+CRIU 4.2 on kernel 6.18.58.1-microsoft-standard-WSL2. Both native agents ran on the
+same WSL2 host outside the Kubernetes Pods. The final native diagnostic directory
+was /tmp/execsnap-kubernetes-pm7kp1i4. The final simulated run used
+/tmp/execsnap-kubernetes-l1wdhzum.
+
+Observed results:
+
+- Execution CRs started real native workloads through the TLS coordinator and
+  preserved the source's in-memory token.
+- Checkpoint CRs captured and released a committed native group. Recovery CRs
+  branched and rolled back that group with independent PID namespaces and
+  private workspaces; the restored token and subsequent progress were verified.
+- Controller Pod replacement retained UID-based operation identity without
+  duplicate jobs. Kubernetes rejected immutable-spec edits.
+- Deleting a recovery CR retained its finalizer while a native agent was paused.
+  Cleanup finished only after that agent resumed and confirmed shutdown. The
+  originals continued during branch cleanup and were cancelled for rollback.
+- Deleting a committed checkpoint CR retained its native coordinator manifest.
+- API clients rejected an untrusted certificate and invalid bearer token. A TCP
+  client that did not send its TLS handshake did not prevent other API requests;
+  TLS handshakes run in request workers rather than blocking the accept loop.
+
+Live admission exposed and corrected a CRD schema issue: the executions array now
+uses Kubernetes set-list semantics instead of the unsupported uniqueItems flag.
+The tests also handle the coordinator's deliberate StatefulSet OnDelete strategy
+by waiting for Pod readiness instead of using RollingUpdate rollout status.
+
+Portable tests cover durable intent before external mutation, lost create
+responses, controller/coordinator identity handling, deletion before creation,
+unknown ownership and finalizer retention, UID/resourceVersion preconditions,
+unrelated finalizers, immutable specs, pinned reference IDs, committed-manifest
+retention, request-lookup credential scope, projected token rotation, manifest
+security/storage settings and Kubernetes set-order semantics.
+
+The final regression suite ran 171 tests per platform: Windows passed 166 with
+five skips; WSL2 Linux passed 170 with one skip. No failures remained. Manifest
+rendering, container build, Python compilation and git diff whitespace checks
+passed. The native agents and test workloads were stopped, custom-resource
+cleanup completed, and the disposable kind cluster was deleted after validation.
+No project release archive was created.
+
+This validates the documented ExecSnap custom-resource interface and native host
+agent profile. It does not establish arbitrary Kubernetes Pod/container checkpoint
+support, automatic native host provisioning, multi-tenant isolation, multi-worker
+Kubernetes acceptance or coordinator high availability. See PHASE10.md for exact
+setup commands, uninstall order, retained artifacts and limits. Phase 11 high
+availability and Phase 12 production hardening remain. The standalone Phase 3
+acceptance is still deferred.
