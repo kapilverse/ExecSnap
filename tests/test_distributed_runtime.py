@@ -74,3 +74,20 @@ class DistributedRuntimeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "no longer active"):
                     distributed_runtime.capture(execsnap, path)
                 runtime.assert_not_called()
+
+
+    def test_uncertain_dump_fences_the_owned_generation_before_release(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(execsnap, "ROOT", Path(tmp)):
+            path = Path(tmp) / "journal"
+            identity = {"start_ticks": 1, "boot": "boot"}
+            path.write_text(json.dumps({"proof": {}, "run": "owned", "lease_file": "lease",
+                                        "snapshot": "pending", "identity": identity, "state": "capturing"}))
+            runs = Path(tmp) / "runs"
+            runs.mkdir()
+            record = {"identity": identity, "workload_pid": 42}
+            (runs / "owned.json").write_text(json.dumps(record))
+            with patch.object(execsnap, "branch_alive", return_value=True),                     patch.object(distributed_runtime.branch_runtime, "check_lease"),                     patch.object(distributed_runtime.signal, "SIGKILL", 9, create=True),                     patch.object(distributed_runtime, "send") as send:
+                released = distributed_runtime.release(execsnap, {"lease_file": "lease"}, path, True)
+                self.assertFalse(released)
+                send.assert_called_once_with(record, 9)
+                self.assertEqual(json.loads(path.read_text())["state"], "capturing")
