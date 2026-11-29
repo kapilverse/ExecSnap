@@ -284,7 +284,10 @@ def checkpoint(args):
             options, previous = precopy.prepare(sys.modules[__name__], args.pid, tmp, work, rounds)
             extra.extend(options)
         command(*backend, "dump", "-t", str(args.pid), "-D", str(tmp), "-W", str(work),
-                "--shell-job", "--leave-stopped" if migration else "--leave-running", *extra)
+                "--shell-job", "--leave-stopped" if migration or getattr(args, "keep_stopped", False) else "--leave-running", *extra)
+        checkpoint_proof = getattr(args, "checkpoint_proof", None)
+        if checkpoint_proof is not None:
+            (tmp / "execsnap-group.json").write_text(json.dumps(checkpoint_proof, sort_keys=True))
         if previous is not None:
             precopy.materialize(tmp, previous)
         if not (tmp / "inventory.img").is_file() or (tmp / "inventory.img").stat().st_size == 0:
@@ -312,6 +315,8 @@ def checkpoint(args):
         metadata = {"object": key, "pid": args.pid, "created_at": time.time()}
         if migration:
             metadata["migration_profile"] = json.loads((target / "migration-profile.json").read_text())
+        if checkpoint_proof is not None:
+            metadata["distributed_checkpoint"] = checkpoint_proof
         if capture_tree:
             metadata["process_tree"] = json.loads((target / "execsnap-tree.json").read_text())
         if live:
@@ -350,6 +355,8 @@ def checkpoint_branch(args):
     options = argparse.Namespace(pid=pid, name=args.name, live_workspace=source,
                                  original=original, parent=run["snapshot"],
                                  incremental=getattr(args, "incremental", False))
+    options.keep_stopped = getattr(args, "keep_stopped", False)
+    options.checkpoint_proof = getattr(args, "checkpoint_proof", None)
     if run.get("isolation_mode") == "independent":
         procfd = os.open(f"/proc/{pid}", os.O_DIRECTORY)
         try:
@@ -1242,7 +1249,21 @@ def audit_store():
         except (OSError, ValueError) as exc:
             deltas[archive.stem] = {"status": "invalid"}
             errors.append({"delta": archive.stem, "error": str(exc)})
-    return {"ok": not errors, "blocks": blocks, "unreferenced_blocks": sorted(set(blocks) - block_refs), "references": references, "objects": objects, "deltas": deltas,
+    checkpoint_pins = {}
+    for pin in sorted((ROOT / "checkpoint_pins").glob("*")):
+        try:
+            if pin.is_symlink() or not pin.is_file():
+                raise ValueError("checkpoint retention pin must be a regular file")
+            proof = json.loads(pin.read_text())
+            if not isinstance(proof, dict) or set(proof) != {"checkpoint", "job", "fence"}:
+                raise ValueError("invalid checkpoint retention pin")
+            metadata = read_ref(pin.name).get("distributed_checkpoint")
+            if not isinstance(metadata, dict) or any(metadata.get(key) != value for key, value in proof.items()):
+                raise ValueError("checkpoint retention proof differs from its reference")
+            checkpoint_pins[pin.name] = proof
+        except (OSError, ValueError) as exc:
+            errors.append({"checkpoint_pin": pin.name, "error": str(exc)})
+    return {"ok": not errors, "checkpoint_pins": checkpoint_pins, "blocks": blocks, "unreferenced_blocks": sorted(set(blocks) - block_refs), "references": references, "objects": objects, "deltas": deltas,
             "unreferenced_objects": sorted(set(objects) - set(references.values())),
             "filesystem_objects": files, "unreferenced_filesystem_objects": sorted(set(files) - file_refs), "errors": errors}
 
@@ -1251,6 +1272,14 @@ def snapshot_dependents(name):
     """References and incremental archives that make a snapshot non-deletable."""
     snapshot_path(name)
     dependents = []
+    pin = ROOT / "checkpoint_pins" / name
+    if pin.exists() or pin.is_symlink():
+        if pin.is_symlink() or not pin.is_file():
+            raise ValueError("unsafe distributed checkpoint retention pin")
+        proof = json.loads(pin.read_text())
+        if not isinstance(proof, dict) or not isinstance(proof.get("checkpoint"), str):
+            raise ValueError("invalid distributed checkpoint retention pin")
+        dependents.append({"kind": "checkpoint-set", "name": proof["checkpoint"]})
     runtime = ROOT / "runs" / f"{name}.json"
     if runtime.exists() and read_ref(name).get("execution_branch"):
         dependents.append({"kind": "run", "name": name})
@@ -1427,6 +1456,10 @@ def fsck(args):
 def main():
     parser = argparse.ArgumentParser(description="Content addressed Linux process checkpoints")
     sub = parser.add_subparsers(dest="action", required=True)
+    import distributed_runtime
+    p = sub.add_parser("group-capture", help="internal frozen checkpoint participant capture")
+    p.add_argument("journal")
+    p.set_defaults(fn=lambda args: distributed_runtime.capture(sys.modules[__name__], args.journal))
     import cluster_cli
     cluster_cli.register(sub, sys.modules[__name__])
     import migration_cli
