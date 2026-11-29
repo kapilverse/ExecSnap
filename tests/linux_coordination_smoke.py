@@ -39,9 +39,11 @@ def wait_for(action, predicate=lambda value: bool(value), timeout=30):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint-test", action="store_true")
+    parser.add_argument('--recovery-test', action='store_true')
     parser.add_argument("--remote-node")
     parser.add_argument("--remote-project")
     args = parser.parse_args()
+    args.checkpoint_test = args.checkpoint_test or args.recovery_test
     if args.remote_node and (args.remote_node.startswith("-") or not args.remote_project):
         parser.error("supply an SSH node and --remote-project")
     if sys.platform != "linux" or os.geteuid() != 0:
@@ -89,7 +91,7 @@ def main():
         wait_for(lambda: client.request("GET", "/v1/nodes"))
         for node in ("a", "b"):
             client.request("POST", "/v1/nodes", {"node": node, "token": (root / (node + ".token")).read_text().strip(),
-                                                "capacity": 1, "labels": {"zone": node}})
+                                                "capacity": 2 if args.recovery_test else 1, "labels": {"zone": node}})
         data = root / "data"
         data.mkdir()
         worker = """import json,os,secrets,sys,time
@@ -202,6 +204,96 @@ for counter in range(1800):
                 control(node, run, "hold", False)
                 value = state(node, run)["counter"]
                 wait_for(lambda n=node, r=run: state(n, r), lambda item: item["counter"] > value)
+
+            if args.recovery_test:
+                snapshots = {m['node']: m['snapshot'] for m in checkpoint['manifest']['participants']}
+                wait_for(lambda: client.request('GET', '/v1/nodes')['nodes'],
+                         lambda rows: all(snapshots[n['id']] in n['catalog'] for n in rows), timeout=45)
+
+                def signal_agent_b(signum):
+                    if args.remote_node:
+                        remote_python("import os,sys; from pathlib import Path; pid=int(Path(sys.argv[1]).read_text()); "
+                                      "assert b'node_agent.py' in Path('/proc/'+str(pid)+'/cmdline').read_bytes(); "
+                                      "os.kill(pid,int(sys.argv[2]))", root / 'agent-b.pid', int(signum))
+                    else:
+                        agents['b'].send_signal(signum)
+
+                def recovery_request(label, mode='branch'):
+                    body = dict(checkpoint=group['id'], name=label, key=label, mode=mode, timeout=90)
+                    item = client.request('POST', '/v1/recoveries', body)
+                    assert client.request('POST', '/v1/recoveries', body)['id'] == item['id']
+                    return item
+
+                def recovery_status(item):
+                    return client.request('GET', '/v1/recoveries/' + item['id'])
+
+                signal_agent_b(signal.SIGSTOP)
+                try:
+                    branched = recovery_request('branch-restart')
+                    pending = wait_for(lambda: recovery_status(branched),
+                                       lambda item: any(m['node']=='a' and m['state']=='prepared' for m in item['members']),
+                                       timeout=6)
+                    assert pending['decision'] is None
+                    member_a = next(m for m in pending['members'] if m['node']=='a')
+                    record = runtime('a', member_a['run'])
+                    assert Path('/proc/'+str(record['workload_pid'])+'/stat').read_bytes().rsplit(b')',1)[1].split()[0] == b'T'
+                    assert not Path(record['release_file']).exists()
+                    coordinator.kill()
+                    coordinator.wait(timeout=5)
+                    coordinator = spawn(command, 'coordinator')
+                    wait_for(lambda: client.request('GET', '/v1/nodes'), timeout=3)
+                finally:
+                    signal_agent_b(signal.SIGCONT)
+                branched = wait_for(lambda: recovery_status(branched), lambda item: item['state']=='running', timeout=45)
+                assert branched['decision']=='commit' and branched['manifest_hash']==checkpoint['manifest_hash']
+                for member in branched['members']:
+                    node, run = member['node'], member['run']
+                    assert state(node, run)['token']==before['token']
+                    assert runtime(node, run)['workspace_path'] != runtime(node, 'run-'+node)['workspace_path']
+                    assert runtime(node, run)['identity']['pid_ns'] != runtime(node, 'run-'+node)['identity']['pid_ns']
+                    control(node, run, 'hold', False)
+                    value = state(node, run)['counter']
+                    wait_for(lambda n=node,r=run: state(n,r), lambda value2: value2['counter']>value)
+                    assert job_state(a if node=='a' else b)['state']=='running'
+                client.request('POST', '/v1/recoveries/'+branched['id']+'/abort', {})
+                wait_for(lambda: recovery_status(branched), lambda item: item['state']=='failed', timeout=20)
+
+                # A prepared peer must never run when another node cannot restore.
+                # Only the disposable test-store reference is temporarily moved.
+                missing = root / 'b/refs' / snapshots['b']
+                hidden = missing.with_suffix('.held')
+                signal_agent_b(signal.SIGSTOP)
+                try:
+                    failed = recovery_request('partial-restore-failure')
+                    wait_for(lambda: recovery_status(failed),
+                             lambda item: any(m['node']=='a' and m['state']=='prepared' for m in item['members']), timeout=6)
+                    if args.remote_node:
+                        remote_python('from pathlib import Path; import sys; Path(sys.argv[1]).rename(sys.argv[2])', missing, hidden)
+                    else:
+                        missing.rename(hidden)
+                finally:
+                    signal_agent_b(signal.SIGCONT)
+                try:
+                    failed = wait_for(lambda: recovery_status(failed), lambda item: item['state']=='aborted', timeout=30)
+                    assert failed['decision']=='abort'
+                    for member in failed['members']:
+                        if member['node']=='a':
+                            record=runtime('a',member['run'])
+                            assert not Path(record['release_file']).exists() and not alive(record)
+                finally:
+                    if args.remote_node:
+                        remote_python('from pathlib import Path; import sys; Path(sys.argv[1]).rename(sys.argv[2])', hidden, missing)
+                    elif hidden.exists():
+                        hidden.rename(missing)
+                rolled = recovery_request('rollback-originals', 'rollback')
+                rolled = wait_for(lambda: recovery_status(rolled), lambda item: item['state']=='running', timeout=60)
+                assert all(job_state(job)['state']=='cancelled' for job in (a,b))
+                for member in rolled['members']:
+                    assert state(member['node'], member['run'])['token']==before['token']
+                client.request('POST', '/v1/recoveries/'+rolled['id']+'/abort', {})
+                wait_for(lambda: recovery_status(rolled), lambda item: item['state']=='failed', timeout=20)
+                print('PASS native group branching, paused preparation, coordinator restart, partial-restore abort and fenced rollback', flush=True)
+                return
 
             # An open pipe is outside the consistency profile. Abort releases the good participant.
             control("b", "run-b", "unsupported", True)
