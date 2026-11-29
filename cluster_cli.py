@@ -25,7 +25,7 @@ def register(sub, engine):
     token.set_defaults(fn=lambda args: create_token(args.path))
 
     def execute(args):
-        client = Client(args.url, load_token(args.token_file))
+        client = Client(args.url, load_token(args.token_file), ca_file=args.ca_file)
         action = args.action
         if action == "cluster-node-add":
             if not args.node_token_file.exists():
@@ -90,6 +90,7 @@ def register(sub, engine):
         parser = sub.add_parser(action)
         parser.add_argument("--url", required=True)
         parser.add_argument("--token-file", type=Path, required=True)
+        parser.add_argument('--ca-file', type=Path, help='trusted coordinator CA certificate')
         if action in ('cluster-branch', 'cluster-rollback'):
             parser.add_argument('checkpoint')
             parser.add_argument('name')
