@@ -16,8 +16,12 @@ def identity(pid):
     fields = (proc / "stat").read_bytes().rsplit(b")", 1)[1].split()
     if fields[0] in (b"Z", b"X"):
         raise ProcessLookupError(pid)
-    return {"start_ticks": int(fields[19]), "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-            "pid_ns": os.readlink(proc / "ns/pid"), "mount_ns": os.readlink(proc / "ns/mnt")}
+    return {
+        "start_ticks": int(fields[19]),
+        "boot": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        "pid_ns": os.readlink(proc / "ns/pid"),
+        "mount_ns": os.readlink(proc / "ns/mnt"),
+    }
 
 
 def validate_task(pid, data, target):
@@ -39,8 +43,11 @@ def validate_task(pid, data, target):
             raise ValueError(f"unsupported restored file descriptor {fd.name}")
     for line in (proc / "maps").read_bytes().splitlines():
         perms = line.split()[1]
-        if perms[3:] == b"s" and (perms[1:2] == b"w" or len(line.split(None, 5)) < 6
-                                  or not line.split(None, 5)[5].startswith(b"/")):
+        if perms[3:] == b"s" and (
+            perms[1:2] == b"w"
+            or len(line.split(None, 5)) < 6
+            or not line.split(None, 5)[5].startswith(b"/")
+        ):
             raise ValueError("writable or anonymous shared mappings are unsupported")
 
 
@@ -49,9 +56,12 @@ def check_lease(path):
     if not isinstance(lease, dict):
         raise ValueError("invalid ownership lease")
     deadline = lease.get("deadline")
-    if (type(deadline) not in (int, float) or not math.isfinite(deadline)
-            or deadline <= time.monotonic()
-            or lease.get("boot") != Path("/proc/sys/kernel/random/boot_id").read_text().strip()):
+    if (
+        type(deadline) not in (int, float)
+        or not math.isfinite(deadline)
+        or deadline <= time.monotonic()
+        or lease.get("boot") != Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    ):
         raise RuntimeError("execution ownership lease expired")
 
 
@@ -78,7 +88,11 @@ def watch_lease(path, work):
             check_lease(path)
         except (OSError, ValueError, RuntimeError, AttributeError):
             try:
-                print("execution ownership lease expired; tearing down namespace", file=sys.stderr, flush=True)
+                print(
+                    "execution ownership lease expired; tearing down namespace",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 write_outcome(work, {"reason": "lease_expired", "exit_code": 70})
             finally:
                 os._exit(70)
@@ -102,7 +116,7 @@ def enable_loopback():
 
 def await_release(path, token, lease_file):
     if lease_file is None:
-        raise ValueError('paused group restore requires an ownership lease')
+        raise ValueError("paused group restore requires an ownership lease")
     while True:
         check_lease(lease_file)
         try:
@@ -110,8 +124,8 @@ def await_release(path, token, lease_file):
         except FileNotFoundError:
             time.sleep(.05)
             continue
-        if value != {'token': token}:
-            raise ValueError('group release token does not match this execution generation')
+        if value != {"token": token}:
+            raise ValueError("group release token does not match this execution generation")
         return
 
 
@@ -127,27 +141,52 @@ def supervise(work, target, host_proc, lease_file=None, release_file=None, relea
     data = work / "data"
     subprocess.run(["mount", "--bind", str(data), str(target)], check=True)
     with (work / "restore.log").open("wb") as log:
-        subprocess.run(["criu", "restore", "-D", str(work / "images"), "-W", str(work),
-                        "--restore-detached", "--leave-stopped", "--pidfile", str(work / "inner.pid")],
-                       check=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        subprocess.run(
+            [
+                "criu", "restore",
+                "-D", str(work / "images"),
+                "-W", str(work),
+                "--restore-detached",
+                "--leave-stopped",
+                "--pidfile", str(work / "inner.pid"),
+            ],
+            check=True,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+        )
     pid = int((work / "inner.pid").read_text())
     if {int(p.name) for p in Path("/proc").iterdir() if p.name.isdecimal()} != {1, pid}:
         raise ValueError("unexpected processes in restored namespace")
     validate_task(pid, data, target)
     print(json.dumps([int(host_init), pid]), flush=True)
+
     # If the launcher disappears before persisting the identity, PID 1 exits.
     # Linux then tears down all tasks in this PID namespace.
-    expected = b'prepare\n' if release_file is not None else b'resume\n'
+    expected = b"prepare\n" if release_file is not None else b"resume\n"
     if sys.stdin.buffer.readline() != expected:
         return
+
     if release_file is not None:
-        print('prepared', flush=True)
-        await_release(release_file, release_token, lease_file)
+        print("prepared", flush=True)
+        try:
+            await_release(release_file, release_token, lease_file)
+        except (OSError, ValueError, RuntimeError, AttributeError) as exc:
+            write_outcome(work, {
+                "reason": "release_wait_failed",
+                "exit_code": 70,
+                "error": str(exc),
+            })
+            return
+
     os.kill(pid, signal.SIGCONT)
     if release_file is None:
         print("resumed", flush=True)
     _, status = os.waitpid(pid, 0)
-    write_outcome(work, {"reason": "exited", "exit_code": os.waitstatus_to_exitcode(status)})
+    write_outcome(work, {
+        "reason": "exited",
+        "exit_code": os.waitstatus_to_exitcode(status),
+    })
 
 
 if __name__ == "__main__":
