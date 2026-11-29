@@ -76,6 +76,8 @@ class Coordinator:
                     state TEXT NOT NULL, at REAL NOT NULL, detail TEXT);
             """)
             connection.execute("INSERT OR IGNORE INTO cluster_config VALUES('id',?)", (uuid.uuid4().hex,))
+        from distributed_checkpoints import CheckpointSets
+        self.checkpoints = CheckpointSets(self)
 
     @contextmanager
     def connect(self):
@@ -116,6 +118,7 @@ class Coordinator:
             connection.execute("UPDATE jobs SET state='unknown',updated=?,error=? WHERE id=?",
                                (now, "node heartbeat expired; ownership retained", row["id"]))
             self._event(connection, row["id"], "unknown", "heartbeat expired")
+        self.checkpoints.advance(connection)
 
     def add_node(self, node, token, capacity, node_labels):
         name(node)
@@ -176,7 +179,8 @@ class Coordinator:
         return result
 
     def heartbeat(self, node, request):
-        if not isinstance(request, dict) or set(request) != {"session", "boot", "catalog", "reports"}:
+        if (not isinstance(request, dict) or not {"session", "boot", "catalog", "reports"} <= set(request)
+                or set(request) - {"session", "boot", "catalog", "reports", "checkpoint_reports"}):
             raise ValueError("invalid heartbeat")
         session, boot = name(request["session"]), name(request["boot"])
         catalog, reports = request["catalog"], request["reports"]
@@ -221,6 +225,7 @@ class Coordinator:
                                    (next_state, self.clock(), error, job["id"]))
                 if next_state != job["state"]:
                     self._event(connection, job["id"], next_state, error)
+            self.checkpoints.reports(connection, node, session, request.get("checkpoint_reports", []))
             connection.execute("UPDATE nodes SET session=?,boot=?,last_seen=?,catalog=? WHERE id=?",
                                (session, boot, self.clock(), json.dumps(catalog, sort_keys=True), node))
             occupied = connection.execute("SELECT COUNT(*) FROM jobs WHERE node=? AND state IN (?,?,?,?)",
@@ -242,7 +247,8 @@ class Coordinator:
             jobs = connection.execute("SELECT * FROM jobs WHERE node=? AND session=? AND state IN (?,?,?,?)",
                                       (node, session, *ACTIVE)).fetchall()
             return {"cluster": self.cluster_id(), "lease_seconds": self.lease_seconds,
-                    "jobs": [self._job(row) for row in jobs]}
+                    "jobs": [self._job(row) for row in jobs],
+                    "checkpoints": self.checkpoints.actions(connection, node, session)}
 
     def list_nodes(self):
         with self.transaction() as connection:
@@ -279,6 +285,7 @@ class Coordinator:
                 raise ValueError("execution not found")
             if row["state"] in TERMINAL:
                 return
+            self.checkpoints.abort_job(connection, job)
             state = "cancelled" if row["state"] == "queued" else "stopping"
             connection.execute("UPDATE jobs SET state=?,stop_requested=1,updated=? WHERE id=?",
                                (state, self.clock(), job))
@@ -294,6 +301,7 @@ class Coordinator:
                 raise ValueError("execution not found")
             if row["state"] in TERMINAL:
                 return
+            self.checkpoints.abort_job(connection, job, fenced=True)
             connection.execute("UPDATE jobs SET state='failed',fence=?,updated=?,error=? WHERE id=?",
                                (uuid.uuid4().hex, self.clock(), "operator confirmed execution stopped", job))
             self._event(connection, job, "failed", "operator fence confirmation")
