@@ -55,6 +55,8 @@ class RecoverySets:
                     or len({p['job'] for p in participants}) != len(participants)):
                 raise Conflict('checkpoint manifest is incomplete')
             for participant in participants:
+                if 'identity' not in participant:
+                    raise Conflict('checkpoint lacks a recorded execution identity; capture a new checkpoint set')
                 identifier(participant.get('identity'))
                 source = connection.execute('SELECT * FROM jobs WHERE id=?', (participant['job'],)).fetchone()
                 if source is None:
