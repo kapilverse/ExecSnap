@@ -9,7 +9,7 @@ import sqlite3
 import time
 import uuid
 
-ACTIVE = ("assigned", "running", "stopping", "unknown")
+ACTIVE = ("assigned", "prepared", "running", "stopping", "unknown")
 TERMINAL = ("completed", "failed", "cancelled")
 
 
@@ -75,9 +75,13 @@ class Coordinator:
                     sequence INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL,
                     state TEXT NOT NULL, at REAL NOT NULL, detail TEXT);
             """)
+            if 'capabilities' not in {row[1] for row in connection.execute('PRAGMA table_info(nodes)')}:
+                connection.execute("ALTER TABLE nodes ADD COLUMN capabilities TEXT NOT NULL DEFAULT '[]'")
             connection.execute("INSERT OR IGNORE INTO cluster_config VALUES('id',?)", (uuid.uuid4().hex,))
         from distributed_checkpoints import CheckpointSets
         self.checkpoints = CheckpointSets(self)
+        from distributed_recovery import RecoverySets
+        self.recoveries = RecoverySets(self)
 
     @contextmanager
     def connect(self):
@@ -112,13 +116,14 @@ class Coordinator:
         now = self.clock()
         rows = connection.execute(
             "SELECT j.id FROM jobs j JOIN nodes n ON j.node=n.id "
-            "WHERE j.state IN ('assigned','running','stopping') AND n.last_seen<=?",
+            "WHERE j.state IN ('assigned','prepared','running','stopping') AND n.last_seen<=?",
             (now - self.lease_seconds,)).fetchall()
         for row in rows:
             connection.execute("UPDATE jobs SET state='unknown',updated=?,error=? WHERE id=?",
                                (now, "node heartbeat expired; ownership retained", row["id"]))
             self._event(connection, row["id"], "unknown", "heartbeat expired")
         self.checkpoints.advance(connection)
+        self.recoveries.advance(connection)
 
     def add_node(self, node, token, capacity, node_labels):
         name(node)
@@ -180,10 +185,14 @@ class Coordinator:
 
     def heartbeat(self, node, request):
         if (not isinstance(request, dict) or not {"session", "boot", "catalog", "reports"} <= set(request)
-                or set(request) - {"session", "boot", "catalog", "reports", "checkpoint_reports"}):
+                or set(request) - {"session", "boot", "catalog", "reports", "checkpoint_reports", "capabilities"}):
             raise ValueError("invalid heartbeat")
         session, boot = name(request["session"]), name(request["boot"])
         catalog, reports = request["catalog"], request["reports"]
+        capabilities = request.get('capabilities', [])
+        if (not isinstance(capabilities, list) or len(capabilities) > 16
+                or any(not isinstance(item, str) or len(item) > 128 for item in capabilities)):
+            raise ValueError('invalid node capabilities')
         if not isinstance(catalog, dict) or len(catalog) > 128:
             raise ValueError("catalog must contain at most 128 checkpoints")
         for snapshot, identity in catalog.items():
@@ -197,7 +206,7 @@ class Coordinator:
             if owner is None:
                 raise Unauthorized("node is not enrolled")
             if (owner["session"], owner["boot"]) != (session, boot):
-                if connection.execute("SELECT 1 FROM jobs WHERE node=? AND state IN (?,?,?,?)",
+                if connection.execute("SELECT 1 FROM jobs WHERE node=? AND state IN (?,?,?,?,?)",
                                       (node, *ACTIVE)).fetchone():
                     raise Conflict("node session changed while execution ownership is unresolved")
             for report in reports:
@@ -210,8 +219,9 @@ class Coordinator:
                         (node, session, report.get("fence"))):
                     raise Conflict("stale or foreign execution report")
                 state = report.get("state")
-                if state not in ("running", "completed", "failed", "unknown"):
+                if state not in ("prepared", "running", "completed", "failed", "unknown"):
                     raise ValueError("invalid reported execution state")
+                self.recoveries.validate_report(connection, job, state)
                 next_state = "cancelled" if job["stop_requested"] and state in ("completed", "failed") else state
                 if job["state"] in TERMINAL:
                     if job["state"] != next_state:
@@ -220,15 +230,16 @@ class Coordinator:
                 error = report.get("error")
                 if error is not None and (not isinstance(error, str) or len(error) > 4096):
                     raise ValueError("invalid execution error")
-                next_state = "stopping" if job["stop_requested"] and state == "running" else next_state
+                next_state = "stopping" if job["stop_requested"] and state in ("prepared", "running") else next_state
                 connection.execute("UPDATE jobs SET state=?,updated=?,error=? WHERE id=?",
                                    (next_state, self.clock(), error, job["id"]))
                 if next_state != job["state"]:
                     self._event(connection, job["id"], next_state, error)
             self.checkpoints.reports(connection, node, session, request.get("checkpoint_reports", []))
-            connection.execute("UPDATE nodes SET session=?,boot=?,last_seen=?,catalog=? WHERE id=?",
-                               (session, boot, self.clock(), json.dumps(catalog, sort_keys=True), node))
-            occupied = connection.execute("SELECT COUNT(*) FROM jobs WHERE node=? AND state IN (?,?,?,?)",
+            connection.execute("UPDATE nodes SET session=?,boot=?,last_seen=?,catalog=?,capabilities=? WHERE id=?",
+                               (session, boot, self.clock(), json.dumps(catalog, sort_keys=True), json.dumps(capabilities), node))
+            self.recoveries.advance(connection)
+            occupied = connection.execute("SELECT COUNT(*) FROM jobs WHERE node=? AND state IN (?,?,?,?,?)",
                                           (node, *ACTIVE)).fetchone()[0]
             if owner["enabled"]:
                 node_labels = json.loads(owner["labels"])
@@ -244,24 +255,27 @@ class Coordinator:
                                        (node, session, uuid.uuid4().hex, self.clock(), job["id"]))
                     self._event(connection, job["id"], "assigned", node)
                     occupied += 1
-            jobs = connection.execute("SELECT * FROM jobs WHERE node=? AND session=? AND state IN (?,?,?,?)",
+            jobs = connection.execute("SELECT * FROM jobs WHERE node=? AND session=? AND state IN (?,?,?,?,?)",
                                       (node, session, *ACTIVE)).fetchall()
             return {"cluster": self.cluster_id(), "lease_seconds": self.lease_seconds,
-                    "jobs": [self._job(row) for row in jobs],
-                    "checkpoints": self.checkpoints.actions(connection, node, session)}
+                    "jobs": [self._job(row) for row in jobs if not json.loads(row['request']).get('recovery')
+                             or 'paused-group-restore-v1' in capabilities],
+                    "checkpoints": self.checkpoints.actions(connection, node, session),
+                    "release_jobs": self.recoveries.releases(connection, node, session)}
 
     def list_nodes(self):
         with self.transaction() as connection:
             self._expire(connection)
             rows = connection.execute(
-                "SELECT id,labels,capacity,enabled,session,boot,last_seen,catalog FROM nodes ORDER BY id").fetchall()
+                "SELECT id,labels,capacity,enabled,session,boot,last_seen,catalog,capabilities FROM nodes ORDER BY id").fetchall()
             result = []
             for row in rows:
                 node = dict(row)
                 node["labels"] = json.loads(node["labels"])
                 node["catalog"] = json.loads(node["catalog"])
+                node['capabilities'] = json.loads(node['capabilities'])
                 node["occupied"] = connection.execute(
-                    "SELECT COUNT(*) FROM jobs WHERE node=? AND state IN (?,?,?,?)",
+                    "SELECT COUNT(*) FROM jobs WHERE node=? AND state IN (?,?,?,?,?)",
                     (node["id"], *ACTIVE)).fetchone()[0]
                 node["online"] = node["last_seen"] is not None and node["last_seen"] > self.clock() - self.lease_seconds
                 result.append(node)
@@ -286,7 +300,7 @@ class Coordinator:
             if row["state"] in TERMINAL:
                 return
             self.checkpoints.abort_job(connection, job)
-            state = "cancelled" if row["state"] == "queued" else "stopping"
+            state = "cancelled" if row["state"] in ("queued", "held") else "stopping"
             connection.execute("UPDATE jobs SET state=?,stop_requested=1,updated=? WHERE id=?",
                                (state, self.clock(), job))
             self._event(connection, job, state)
