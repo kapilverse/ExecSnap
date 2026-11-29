@@ -33,3 +33,5 @@ jobs:
         run: sudo -n python3 tests/linux_incremental_smoke.py
       - name: Verify native migration and recovery between local stores
         run: sudo -n python3 tests/linux_migration_smoke.py
+      - name: Verify coordinated node execution and outage fencing
+        run: sudo -n python3 tests/linux_coordination_smoke.py
