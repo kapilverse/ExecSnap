@@ -1,0 +1,16 @@
+[Unit]
+Description=ExecSnap host checkpoint worker
+PartOf=execsnap.service
+
+[Service]
+Type=notify
+User=root
+Group=root
+UMask=0077
+Environment=EXECSNAP_STORE=/var/lib/execsnap
+Environment=EXECSNAP_LOG_FILE=/var/log/execsnap/worker.log
+# CRIU needs the host mount namespace for host processes. This worker only
+# consumes the local operation ledger and has no HTTP listener.
+ExecStart=/usr/bin/python3 /opt/execsnap/execsnap_service.py --role worker
+Restart=on-failure
+RestartSec=5
