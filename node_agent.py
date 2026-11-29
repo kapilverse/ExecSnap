@@ -19,6 +19,7 @@ from coordinator_api import Client, APIError
 import execsnap
 from execsnap_service import load_token
 import migration_cli
+import distributed_runtime
 
 
 class Agent:
@@ -39,6 +40,8 @@ class Agent:
         self.catalog_at = 0
         self.catalog_thread = None
         self.stopping = False
+        self.checkpoint_commands = {}
+        self.checkpoint_workers = {}
 
     def save_session(self):
         execsnap.write_runtime(self.directory / "session.json",
@@ -159,6 +162,48 @@ class Agent:
                 self.renew(task, 0)
                 self.save({**task, "acked": True})
 
+    def checkpoint_reports(self):
+        directory = self.directory / "checkpoints" if getattr(self, "checkpoint_commands", {}) else None
+        reports = []
+        for command in getattr(self, "checkpoint_commands", {}).values():
+            value = distributed_runtime.report(execsnap, command, directory)
+            if value is not None:
+                reports.append(value)
+        return reports
+
+    def checkpoint_actions(self, commands):
+        if not commands and not getattr(self, "checkpoint_commands", {}):
+            return
+        directory = self.directory / "checkpoints"
+        self.checkpoint_commands = {(value["checkpoint"], value["job"]): value for value in commands}
+        for key, command in self.checkpoint_commands.items():
+            worker = self.checkpoint_workers.get(key)
+            if worker is not None and worker.is_alive():
+                continue
+            path = distributed_runtime.journal_path(directory, command)
+            journal = json.loads(path.read_text()) if path.exists() else {}
+            phase = journal.get("state")
+            if ((command["action"] == "freeze" and phase in ("frozen", "prepared", "failed"))
+                    or (command["action"] == "capture" and phase in ("prepared", "failed"))
+                    or (command["action"] == "release" and phase == "released"
+                        and (command["set_state"] == "committed" or not
+                             (self.store / "checkpoint_pins" / command["snapshot"]).exists()))):
+                continue
+            task = self.tasks.get(command["job"])
+
+            def run(value=command, owner=task):
+                try:
+                    if self.stopping and value["action"] != "release":
+                        raise RuntimeError("node agent is stopping during checkpoint barrier")
+                    distributed_runtime.handle(execsnap, owner, value, directory, stopping=self.stopping)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                    logging.error("checkpoint participant failed: %s", exc)
+                    distributed_runtime.failed(execsnap, value, directory, exc)
+
+            worker = threading.Thread(target=run, daemon=True)
+            self.checkpoint_workers[key] = worker
+            worker.start()
+
     def tick(self):
         if not self.stopping:
             self.refresh_catalog()
@@ -166,7 +211,8 @@ class Agent:
         sent = time.monotonic()
         response = self.client.request("POST", f"/v1/nodes/{self.node}/heartbeat",
                                        {"session": self.session, "boot": self.boot,
-                                        "catalog": {} if self.stopping else self.catalog, "reports": reports})
+                                        "catalog": {} if self.stopping else self.catalog, "reports": reports,
+                                        "checkpoint_reports": self.checkpoint_reports()})
         if self.cluster is not None and self.cluster != response["cluster"]:
             raise RuntimeError("coordinator identity changed; inspect node enrollment")
         if self.cluster is None:
@@ -189,6 +235,7 @@ class Agent:
                 self.launch(job, deadline)
             elif task["fence"] == job["fence"]:
                 self.renew(task, 0 if job["stop_requested"] or self.stopping else deadline)
+        self.checkpoint_actions(response.get("checkpoints", []))
 
     def stop(self):
         self.stopping = True
