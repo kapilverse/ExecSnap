@@ -2,7 +2,7 @@
 
 > **Checkpoint a running Linux process. Branch it. Restore it. Keep going.**
 
-ExecSnap is a CRIU-powered, single-host Linux platform for capturing live process state and bringing it back later. It combines memory checkpoints, application-data workspaces, incremental deltas, integrity verification, and production operations tooling in one system.
+ExecSnap is a CRIU-powered Linux platform for capturing live process state and bringing it back later. It combines private execution branches, incremental storage, cross-host migration, coordinated checkpoint/recovery groups, and Kubernetes request integration.
 
 Built and validated on an Ubuntu EC2 host with **CRIU 4.2**.
 
@@ -15,6 +15,8 @@ Built and validated on an Ubuntu EC2 host with **CRIU 4.2**.
 - Stores snapshots by content hash and verifies them before restore.
 - Creates compact incremental checkpoints for changed state.
 - Runs as a hardened single-host service with backups, metrics, and a durable operation ledger.
+- Coordinates isolated executions and consistent checkpoint/recovery groups across enrolled Linux nodes.
+- Exposes execution, checkpoint and recovery requests as Kubernetes custom resources.
 
 ## 🔄 The idea
 
@@ -213,9 +215,17 @@ Phase 7 adds a durable coordinator, per-node credentials, heartbeats, checkpoint
 
 Phase 8 adds a durable freeze/capture/commit barrier across selected coordinated executions. Verified participant snapshots are retained with a complete immutable group manifest. See [commands, failure recovery and the supported consistency profile](PHASE8.md).
 
+## Distributed rollback and branching
+
+Phase 9 restores committed checkpoint sets as independent groups, with source fencing for rollback and a paused preparation barrier before release. See [commands, recovery behavior and limitations](PHASE9.md).
+
+## Kubernetes integration
+
+Phase 10 adds Kubernetes custom resources for execution, checkpoint and recovery, with a TLS coordinator deployment and safe deletion reconciliation. See [deployment, commands and supported scope](PHASE10.md).
+
 ## 🗺️ What’s next
 
-The current release supports the documented Linux checkpoint, migration and coordinated execution profiles. Coordinated distributed rollback and branching are the next roadmap phase.
+The current release supports the documented Linux checkpoint, migration and coordinated execution profiles. High availability and further production hardening remain roadmap phases.
 
 ## ⚠️ Important boundary
 
