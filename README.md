@@ -209,9 +209,13 @@ Phase 6 now includes source fencing and recovery, compatibility admission, verif
 
 Phase 7 adds a durable coordinator, per-node credentials, heartbeats, checkpoint-aware scheduling, execution ownership, supervisor lease fencing and restart reconciliation. See [setup, commands and recovery](PHASE7.md).
 
+## Consistent checkpoint sets
+
+Phase 8 adds a durable freeze/capture/commit barrier across selected coordinated executions. Verified participant snapshots are retained with a complete immutable group manifest. See [commands, failure recovery and the supported consistency profile](PHASE8.md).
+
 ## 🗺️ What’s next
 
-The current release supports the documented Linux checkpoint, migration and coordinated execution profiles. Distributed consistent checkpoints and distributed rollback are the next roadmap phases.
+The current release supports the documented Linux checkpoint, migration and coordinated execution profiles. Coordinated distributed rollback and branching are the next roadmap phase.
 
 ## ⚠️ Important boundary
 
