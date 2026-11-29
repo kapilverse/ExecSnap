@@ -36,6 +36,8 @@ class ServiceTests(unittest.TestCase):
             store = execsnap_service.OperationStore(database)
             operation_id, _ = store.create("verify", {"kind": "verify", "snapshot": "base"})
             store.transition(operation_id, "running")
+            api_view = execsnap_service.OperationStore(database, recover_running=False)
+            self.assertEqual(api_view.get(operation_id)["state"], "running")
             reopened = execsnap_service.OperationStore(database)
             item = reopened.get(operation_id)
             self.assertEqual(item["state"], "failed")
