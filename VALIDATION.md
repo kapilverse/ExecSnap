@@ -179,3 +179,67 @@ larger stores and target deployment acceptance remain additional work. The
 existing tests/linux_storage_vm.sh provides a separate power-cut harness; it was
 not rerun in this validation session. Original project files were updated;
 no release archive was created.
+
+## Phase 9 distributed rollback and branching — 2026-11-29
+
+Phase 9 passed native acceptance on two local agents in Ubuntu 24.04/WSL2 with
+kernel 6.18.58.1-microsoft-standard-WSL2 and CRIU 4.2. It also passed across two
+separately booted QEMU/KVM Ubuntu 24.04 guests using kernel 6.8.0-147-generic and
+CRIU 4.2. The guests had distinct boot identities and writable disks, on one
+physical host; this was not a test across two physical machines.
+
+```bash
+sudo python3 tests/linux_coordination_smoke.py --recovery-test
+sudo python3 tests/linux_coordination_smoke.py --recovery-test \
+  --remote-node root@destination --remote-project /opt/execsnap
+sudo python3 tests/linux_coordination_smoke.py --checkpoint-test
+python3 -m unittest discover -s tests -q
+```
+
+Observed native results:
+
+- A committed checkpoint set produced independent branch jobs with preserved
+  memory tokens, counter rewind/progress, private data paths and PID namespaces.
+  Originals continued running independently.
+- With one agent paused, the other replacement stayed stopped, its copied state
+  matched the captured filesystem state, and no release file existed. Restarting
+  the coordinator preserved preparation; resuming the agent completed the barrier.
+- Removing one disposable destination reference after placement caused restore
+  failure. The prepared peer was fenced without a release gate. Restoring the
+  reference allowed a subsequent rollback operation.
+- Rollback waited for original-job cancellation before replacement startup.
+  Group cancellation waited for replacement shutdown and retained the commit
+  decision and lineage.
+- The existing Phase 7/8 native regression passed group capture, unsupported-IPC
+  abort recovery, a partially frozen coordinator restart, independent cancellation,
+  agent-loss fencing and coordinator-outage fencing.
+
+The failure-injection run exposed two agent reconciliation gaps: a locally
+observed preflight launcher exit without a runtime reservation, and a prepared
+runtime's durable shutdown outcome. Both now reconcile safely; an interrupted
+launch that the agent did not observe remains unknown and retains ownership.
+New regression tests cover those cases and the persisted supervisor handshake.
+
+Portable coverage additionally checks transactional source cancellation and member
+creation, all-or-nothing capacity/catalog admission, concurrent idempotent requests,
+lineage, timeouts, partial restore failure, cancellation after commit, expired node
+ownership, missing member records, legacy manifests without execution identities,
+capability downgrade, stale gate tokens, expired leases, HTTP/CLI behavior and node
+credential scope. The final suite ran 154 tests per platform: Windows passed 149
+with five skips; WSL2 Linux passed 153 with one skip. No failures remained.
+Compilation and git diff whitespace checks passed.
+
+The final cross-host diagnostic directory was /tmp/execsnap-cluster-1trn165q on
+the test guests. The passing local recovery diagnostic directory was
+/tmp/execsnap-cluster-kovsf_ao; the Phase 7/8 regression used
+/tmp/execsnap-cluster-je5pbbb6. Test agents/workloads were stopped and disposable
+VMs were shut down after validation. Original source files were updated directly;
+no release archive was produced.
+
+The supported recovery profile and exact administrative commands are in PHASE9.md.
+Recovery uses recorded nodes and retained local snapshots, not automatic
+cross-node artifact transfer. Release after commit is asynchronous, and subsequent
+failure cannot undo external side effects. Older Phase 8 sets need a new capture
+to obtain recovery compatibility identities. Kubernetes integration, high
+availability and production hardening remain later phases. The standalone
+Phase 3 native acceptance remains deferred.
