@@ -262,6 +262,7 @@ class KubernetesManifestTests(unittest.TestCase):
     def test_deployment_has_persistent_single_writer_tls_and_scoped_permissions(self):
         items=render('execsnap','example/execsnap:v10')['items']
         coordinator=next(i for i in items if i['kind']=='StatefulSet')
+        self.assertEqual(coordinator['spec']['template']['spec']['containers'][0]['readinessProbe']['httpGet']['path'], '/readyz')
         self.assertEqual(coordinator['spec']['replicas'],1)
         self.assertEqual(coordinator['spec']['volumeClaimTemplates'][0]['spec']['accessModes'],['ReadWriteOnce'])
         self.assertFalse(coordinator['spec']['template']['spec']['automountServiceAccountToken'])
