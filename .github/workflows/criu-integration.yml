@@ -23,3 +23,13 @@ jobs:
         run: sudo -n python3 tests/linux_smoke.py
       - name: Restore concurrent private workspaces
         run: sudo -n python3 tests/linux_workspace_smoke.py --ready-runs 3
+      - name: Exercise independent execution branches and child checkpoints
+        run: sudo -n python3 tests/linux_independent_smoke.py
+      - name: Checkpoint process trees and threads
+        run: |
+          sudo -n python3 tests/linux_process_tree_smoke.py
+          sudo -n python3 tests/linux_threads_smoke.py
+      - name: Verify pre-copy and shared delta reconstruction
+        run: sudo -n python3 tests/linux_incremental_smoke.py
+      - name: Verify native migration and recovery between local stores
+        run: sudo -n python3 tests/linux_migration_smoke.py
