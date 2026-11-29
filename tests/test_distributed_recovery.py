@@ -192,9 +192,13 @@ class RecoveryTests(unittest.TestCase):
 
     def test_rollback_request_failure_rolls_back_source_cancellation_and_members(self):
         real_event = self.c._event
+        held = 0
         def fail(connection, job, state, detail=None):
+            nonlocal held
             if state == 'held':
-                raise RuntimeError('injected transaction failure')
+                held += 1
+                if held == 2:
+                    raise RuntimeError('injected transaction failure')
             real_event(connection, job, state, detail)
         with patch.object(self.c, '_event', fail), self.assertRaises(RuntimeError):
             self.create('rollback')
@@ -208,6 +212,7 @@ class RecoveryTests(unittest.TestCase):
         item = self.c.recoveries.get(group['id'])
         self.assertEqual(item['decision'], 'abort')
         self.assertEqual(self.beat('b')['release_jobs'], [])
+        self.assertTrue(all(j['stop_requested'] for j in self.c.list_jobs() if j['request'].get('recovery')==group['id']))
 
     def test_http_cli_recovery_roundtrip_and_node_token_scope(self):
         import os
