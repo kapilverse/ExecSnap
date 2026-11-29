@@ -9,7 +9,7 @@ import tarfile
 import tempfile
 
 
-ALLOWED_ROOTS = {"refs", "objects", "files", "deltas", "blocks"}
+ALLOWED_ROOTS = {"refs", "objects", "files", "deltas", "blocks", "checkpoint_pins"}
 
 
 def safe_member_path(name):
