@@ -238,6 +238,9 @@ for counter in range(1800):
                     record = runtime('a', member_a['run'])
                     assert Path('/proc/'+str(record['workload_pid'])+'/stat').read_bytes().rsplit(b')',1)[1].split()[0] == b'T'
                     assert not Path(record['release_file']).exists()
+                    saved_a = next(m for m in checkpoint['manifest']['participants'] if m['node']=='a')
+                    captured = json.loads(read_node('a', root / 'a/files' / saved_a['files_object'] / 'state.json'))
+                    assert state('a', member_a['run']) == captured
                     coordinator.kill()
                     coordinator.wait(timeout=5)
                     coordinator = spawn(command, 'coordinator')
@@ -249,6 +252,7 @@ for counter in range(1800):
                 for member in branched['members']:
                     node, run = member['node'], member['run']
                     assert state(node, run)['token']==before['token']
+                    assert state(node, run)['counter'] < state(node, 'run-'+node)['counter']
                     assert runtime(node, run)['workspace_path'] != runtime(node, 'run-'+node)['workspace_path']
                     assert runtime(node, run)['identity']['pid_ns'] != runtime(node, 'run-'+node)['identity']['pid_ns']
                     control(node, run, 'hold', False)
@@ -292,7 +296,8 @@ for counter in range(1800):
                     assert state(member['node'], member['run'])['token']==before['token']
                 client.request('POST', '/v1/recoveries/'+rolled['id']+'/abort', {})
                 wait_for(lambda: recovery_status(rolled), lambda item: item['state']=='failed', timeout=20)
-                print('PASS native group branching, paused preparation, coordinator restart, partial-restore abort and fenced rollback', flush=True)
+                print('PASS native group branching, paused preparation, coordinator restart, partial-restore abort and fenced rollback',
+                      'across two SSH-connected hosts' if args.remote_node else 'on two local agents', flush=True)
                 return
 
             # An open pipe is outside the consistency profile. Abort releases the good participant.
