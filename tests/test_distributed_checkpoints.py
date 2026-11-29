@@ -144,3 +144,23 @@ class CheckpointBarrierTests(unittest.TestCase):
         group = self.create()
         self.coordinator.cancel(self.jobs["a"])
         self.assertEqual(self.coordinator.checkpoints.get(group["id"])["state"], "aborted")
+
+
+    def test_committed_manifest_cannot_be_aborted(self):
+        group, commands = self.prepare()
+        for node, command in commands.items():
+            self.ack(node, command, "prepared", artifact=self.artifact(command))
+        before = self.coordinator.checkpoints.get(group["id"])["manifest_hash"]
+        with self.assertRaises(Conflict):
+            self.coordinator.checkpoints.abort(group["id"])
+        self.assertEqual(self.coordinator.checkpoints.get(group["id"])["manifest_hash"], before)
+
+
+    def test_missing_participant_cannot_produce_a_partial_manifest(self):
+        group, commands = self.prepare()
+        with self.coordinator.transaction() as connection:
+            connection.execute("DELETE FROM jobs WHERE id=?", (self.jobs["b"],))
+        self.ack("a", commands["a"], "prepared", artifact=self.artifact(commands["a"]))
+        item = self.coordinator.checkpoints.get(group["id"])
+        self.assertEqual(item["state"], "aborted")
+        self.assertIsNone(item["manifest"])
