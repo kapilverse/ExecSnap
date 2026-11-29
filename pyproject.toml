@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "execsnap"
 version = "0.1.0"
-description = "Single-host CRIU checkpoint and restore control plane"
+description = "CRIU checkpoints, migration and coordinated execution with Kubernetes integration"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
@@ -20,10 +20,11 @@ classifiers = [
 [project.scripts]
 execsnap = "execsnap:main"
 execsnap-coordinator = "coordinator_api:main"
+execsnap-kubernetes = "kubernetes_controller:main"
 execsnap-node = "node_agent:main"
 execsnap-service = "execsnap_service:main"
 execsnap-backup = "backup_store:main"
 execsnap-restore = "restore_backup:main"
 
 [tool.setuptools]
-py-modules = ["distributed_checkpoints", "distributed_runtime", "coordination", "coordinator_api", "cluster_cli", "node_agent", "store_lock", "precopy", "migration_cli", "migration_bundle", "migration_compat", "process_tree", "container_runtime", "branch_runtime", "execsnap", "incremental", "private_copy", "execsnap_service", "backup_store", "restore_backup"]
+py-modules = ["kubernetes_controller", "kubernetes_manifests", "distributed_recovery", "distributed_checkpoints", "distributed_runtime", "coordination", "coordinator_api", "cluster_cli", "node_agent", "store_lock", "precopy", "migration_cli", "migration_bundle", "migration_compat", "process_tree", "container_runtime", "branch_runtime", "execsnap", "incremental", "private_copy", "execsnap_service", "backup_store", "restore_backup"]
