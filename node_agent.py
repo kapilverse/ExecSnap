@@ -259,7 +259,9 @@ class Agent:
                 self.renew(task, 0 if job["stop_requested"] or self.stopping else deadline)
                 if (task.get('release_file') and job['id'] in response.get('release_jobs', [])
                         and not job['stop_requested'] and not self.stopping and deadline > time.monotonic()):
-                    execsnap.write_runtime(Path(task['release_file']), {'token': task['fence']})
+                    gate = Path(task['release_file'])
+                    if not gate.exists():
+                        execsnap.write_runtime(gate, {'token': task['fence']}, exclusive=True)
         self.checkpoint_actions(response.get("checkpoints", []))
 
     def stop(self):
@@ -286,6 +288,7 @@ def main():
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--store", type=Path, required=True)
     parser.add_argument("--interval", type=float, default=2)
+    parser.add_argument('--ca-file', type=Path)
     args = parser.parse_args()
     if sys.platform != "linux" or not hasattr(os, "pidfd_open") or os.geteuid() != 0:
         parser.error("node execution requires root on Linux with pidfd support")
@@ -293,7 +296,7 @@ def main():
         parser.error("heartbeat interval must be between 0.2 and 2 seconds")
     os.umask(0o077)
     execsnap.ROOT = args.store.resolve()
-    client = Client(args.coordinator, load_token(args.token_file), timeout=3)
+    client = Client(args.coordinator, load_token(args.token_file), timeout=3, ca_file=args.ca_file)
     stop = False
 
     def shutdown(signum, frame):
