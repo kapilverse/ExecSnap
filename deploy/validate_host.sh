@@ -44,7 +44,14 @@ if command -v nginx >/dev/null 2>&1; then
 fi
 
 if [[ "$FULL" == "1" ]]; then
+  EXECSNAP_STORE="$STORE" EXECSNAP_TOKEN_FILE="$TOKEN_FILE" EXECSNAP_URL="$URL" \
+    python3 "$PROJECT_DIR/tests/linux_service_smoke.py"
   python3 "$PROJECT_DIR/tests/linux_smoke.py"
+  python3 "$PROJECT_DIR/tests/linux_threads_smoke.py"
+  python3 "$PROJECT_DIR/tests/linux_open_file_smoke.py"
+  python3 "$PROJECT_DIR/tests/linux_process_tree_smoke.py"
+  python3 "$PROJECT_DIR/tests/linux_tcp_smoke.py"
+  python3 "$PROJECT_DIR/tests/linux_branch_smoke.py"
   python3 "$PROJECT_DIR/tests/linux_workspace_smoke.py" --ready-runs 3
 fi
 
