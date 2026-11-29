@@ -24,4 +24,4 @@ execsnap-backup = "backup_store:main"
 execsnap-restore = "restore_backup:main"
 
 [tool.setuptools]
-py-modules = ["execsnap", "incremental", "private_copy", "execsnap_service", "backup_store", "restore_backup"]
+py-modules = ["store_lock", "precopy", "migration_cli", "migration_bundle", "migration_compat", "process_tree", "container_runtime", "branch_runtime", "execsnap", "incremental", "private_copy", "execsnap_service", "backup_store", "restore_backup"]
