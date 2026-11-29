@@ -9,7 +9,7 @@ import tarfile
 import tempfile
 
 
-ALLOWED_ROOTS = {"refs", "objects", "files", "deltas"}
+ALLOWED_ROOTS = {"refs", "objects", "files", "deltas", "blocks"}
 
 
 def safe_member_path(name):
@@ -41,6 +41,7 @@ def restore_backup(archive_path, destination):
             tree = Path(staging) / "store"
             tree.mkdir()
             restored = {}
+            directory_modes = []
             for member in archive.getmembers():
                 if member.name == "manifest.json":
                     continue
@@ -48,6 +49,7 @@ def restore_backup(archive_path, destination):
                 target = tree.joinpath(*relative.parts)
                 if member.isdir():
                     target.mkdir(parents=True, exist_ok=False)
+                    directory_modes.append((target, member.mode & 0o777))
                     continue
                 if not member.isreg() or member.name not in expected:
                     raise ValueError(f"unexpected archive member: {member.name}")
@@ -58,8 +60,11 @@ def restore_backup(archive_path, destination):
                         digest.update(chunk); output.write(chunk)
                 restored[member.name] = {"path": member.name, "bytes": target.stat().st_size,
                                          "sha256": digest.hexdigest()}
+                target.chmod(member.mode & 0o777)
             if restored != expected:
                 raise ValueError("backup content does not match its manifest")
+            for directory, mode in reversed(directory_modes):
+                directory.chmod(mode)
             tree.rename(destination)
     return {"destination": str(destination), "files": len(expected)}
 
