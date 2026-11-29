@@ -89,6 +89,11 @@ def check(args, engine):
 def restore(args, engine):
     check(args, engine)
     expected = engine.read_ref(args.name)
+    requested_identity = getattr(args, "expected_identity", None)
+    if requested_identity is not None:
+        from coordination import snapshot_identity
+        if snapshot_identity(expected) != requested_identity:
+            raise ValueError("local checkpoint changed after coordinator assignment")
     target = engine.snapshot_path(args.run)
     if target.exists():
         existing = engine.read_ref(args.run)
@@ -134,6 +139,7 @@ def register(sub, engine):
             elif name == "migration-restore":
                 parser.add_argument("run")
                 parser.add_argument("--lease-file", help="local coordinator-agent ownership lease")
+                parser.add_argument("--expected-identity", help="coordinator-assigned checkpoint identity")
             elif name == "migration-resume":
                 parser.add_argument("--destination-stopped", required=True, action="store_true")
         parser.set_defaults(fn=fn)
