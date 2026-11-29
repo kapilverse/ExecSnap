@@ -1311,7 +1311,7 @@ def delete_snapshot(args):
             "deleted": False}
     if dependents:
         print(json.dumps(plan, indent=2))
-        raise ValueError("snapshot has dependent branches or incremental deltas")
+        raise ValueError("snapshot has dependent branches, deltas or checkpoint sets")
     if not getattr(args, "apply", False):
         print(json.dumps(plan, indent=2))
         return
