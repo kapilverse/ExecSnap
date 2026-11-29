@@ -40,6 +40,23 @@ def register(sub, engine):
             if args.node:
                 request["node"] = args.node
             result = client.request("POST", "/v1/jobs", {"request": request, "key": args.key or args.run})
+        elif action == "cluster-checkpoint":
+            result = client.request("POST", "/v1/checkpoints",
+                                    {"name": args.name, "jobs": args.jobs, "key": args.key or args.name,
+                                     "timeout": args.timeout})
+        elif action == "cluster-checkpoints":
+            result = client.request("GET", "/v1/checkpoints")
+        elif action in ("cluster-checkpoint-status", "cluster-checkpoint-manifest"):
+            result = client.request("GET", f"/v1/checkpoints/{name(args.checkpoint)}")
+            if action == "cluster-checkpoint-manifest":
+                if result["state"] != "committed" or result["manifest"] is None:
+                    raise ValueError("a complete checkpoint manifest requires a committed barrier")
+                result = {"manifest": result["manifest"], "sha256": result["manifest_hash"]}
+                if args.output is not None:
+                    args.output.parent.mkdir(parents=True, exist_ok=True)
+                    engine.write_runtime(args.output, result, exclusive=True)
+        elif action == "cluster-checkpoint-abort":
+            result = client.request("POST", f"/v1/checkpoints/{name(args.checkpoint)}/abort", {})
         elif action in ("cluster-nodes", "cluster-jobs"):
             result = client.request("GET", "/v1/" + ("nodes" if action == "cluster-nodes" else "jobs"))
         elif action == "cluster-history":
@@ -54,10 +71,21 @@ def register(sub, engine):
         print(json.dumps(result, indent=2))
 
     for action in ("cluster-node-add", "cluster-submit", "cluster-nodes", "cluster-jobs",
-                   "cluster-history", "cluster-cancel", "cluster-fence", "cluster-drain", "cluster-enable"):
+                   "cluster-history", "cluster-cancel", "cluster-fence", "cluster-drain", "cluster-enable",
+                   "cluster-checkpoint", "cluster-checkpoints", "cluster-checkpoint-status",
+                   "cluster-checkpoint-manifest", "cluster-checkpoint-abort"):
         parser = sub.add_parser(action)
         parser.add_argument("--url", required=True)
         parser.add_argument("--token-file", type=Path, required=True)
+        if action == "cluster-checkpoint":
+            parser.add_argument("name")
+            parser.add_argument("jobs", nargs="+")
+            parser.add_argument("--key")
+            parser.add_argument("--timeout", type=int, default=120)
+        elif action in ("cluster-checkpoint-status", "cluster-checkpoint-manifest", "cluster-checkpoint-abort"):
+            parser.add_argument("checkpoint")
+            if action == "cluster-checkpoint-manifest":
+                parser.add_argument("--output", type=Path)
         if action in ("cluster-node-add", "cluster-drain", "cluster-enable"):
             parser.add_argument("node")
         if action == "cluster-node-add":
