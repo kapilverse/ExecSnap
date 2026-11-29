@@ -44,7 +44,7 @@ sudo python3 node_agent.py --node node-a   --coordinator http://127.0.0.1:8790  
 
 Repeat with node-b and its own credentials/store on the second host. Keep the same node name and state directory across agent restarts. One agent process owns each node's state directory.
 
-Agents advertise up to 128 locally verified checkpoints. Admission checks verify the checkpoint images, captured files, destination dependencies and compatibility profile. The coordinator matches the snapshot name and identity, optional node selection and labels. The identity includes the memory object, filesystem object, application path and migration profile. Startup revalidates the checkpoint before restoring it. The private network namespace brings up loopback so a fresh CRIU kernel probe can run there.
+Agents advertise up to 128 locally verified checkpoints. Admission checks verify the checkpoint images, captured files, destination dependencies and compatibility profile. The coordinator matches the snapshot name and identity, optional node selection and labels. The identity includes the memory object, filesystem object, application path and migration profile. Background catalog verification keeps the heartbeat loop responsive during large image scans. Startup revalidates the assigned identity under the store operation lock before restoring it. The private network namespace brings up loopback so a fresh CRIU kernel probe can run there.
 
 Use migration-capture with --stop-source to prepare a migration-compatible checkpoint. Maintain its source fence during destination execution. A checkpoint can intentionally seed several separately named branches.
 
