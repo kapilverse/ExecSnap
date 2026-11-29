@@ -762,6 +762,10 @@ def start_execution(args):
     for binary in ("criu", "unshare", "mount"):
         if not shutil.which(binary):
             raise RuntimeError(f"missing branch prerequisite: {binary}")
+    lease_file = getattr(args, "lease_file", None)
+    if lease_file is not None:
+        lease_file = str(Path(lease_file).resolve(strict=True))
+        branch_runtime.check_lease(lease_file)
     target = Path(ref["files_source"])
     if (not target.is_absolute() or target.resolve(strict=True) != target or not target.is_dir()
             or target == ROOT or target in ROOT.parents or ROOT in target.parents):
@@ -775,8 +779,10 @@ def start_execution(args):
     record = {"name": args.name, "snapshot": args.name, "restored_from": ref["branched_from"],
               "state": "starting", "isolation_mode": "independent", "isolated": True,
               "workspace": args.name, "workspace_path": str(work / "data"),
-              "workspace_target": str(target), "created_at": time.time()}
+              "workspace_target": str(target), "outcome_file": str(work / "outcome.json"), "created_at": time.time()}
     # An immutable branch name gets one execution attempt. Concurrent starts lose here.
+    if lease_file is not None:
+        record["lease_file"] = lease_file
     record["launcher"] = os.getpid()
     record["launcher_identity"] = branch_runtime.identity(os.getpid())
     try:
@@ -801,7 +807,8 @@ def start_execution(args):
                 process = subprocess.Popen(
                     ["unshare", "--mount", "--propagation", "private", "--pid", "--fork",
                      "--kill-child", "--mount-proc", "--net", "--ipc", "--", sys.executable,
-                     str(Path(branch_runtime.__file__).resolve()), str(work), str(target), str(procfd)],
+                     str(Path(branch_runtime.__file__).resolve()), str(work), str(target), str(procfd),
+                     *([lease_file] if lease_file else [])],
                     pass_fds=(procfd,), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                     start_new_session=True)
         finally:
@@ -1420,6 +1427,8 @@ def fsck(args):
 def main():
     parser = argparse.ArgumentParser(description="Content addressed Linux process checkpoints")
     sub = parser.add_subparsers(dest="action", required=True)
+    import cluster_cli
+    cluster_cli.register(sub, sys.modules[__name__])
     import migration_cli
     migration_cli.register(sub, sys.modules[__name__])
     import container_runtime
