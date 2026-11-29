@@ -170,6 +170,17 @@ class CoordinatorHTTPTests(unittest.TestCase):
             admin.request("POST", "/v1/jobs", {"request": {**request, "run": "other"}, "key": "one"})
         self.assertEqual(failure.exception.status, 409)
 
+    def test_request_lookup_is_admin_only_and_does_not_submit_missing_jobs(self):
+        admin = Client(self.url, 'a' * 48)
+        self.assertEqual(admin.request('GET', '/v1/requests/jobs/missing'), {'resource': None})
+        self.assertEqual(self.coordinator.list_jobs(), [])
+        created = admin.request('POST', '/v1/jobs', {'request': {
+            'snapshot': 'base', 'identity': IDENTITY, 'run': 'lookup'}, 'key': 'lookup'})
+        self.assertEqual(admin.request('GET', '/v1/requests/jobs/lookup')['resource']['id'], created['id'])
+        with self.assertRaises(APIError) as failure:
+            Client(self.url, TOKEN).request('GET', '/v1/requests/jobs/lookup')
+        self.assertEqual(failure.exception.status, 401)
+
 
     def test_administrative_cli_round_trip(self):
         import os
