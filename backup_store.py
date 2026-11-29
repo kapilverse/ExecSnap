@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import tarfile
 import tempfile
@@ -12,7 +13,7 @@ import time
 import execsnap
 from execsnap_service import ServiceLock
 
-BACKUP_ROOTS = ("refs", "objects", "files", "deltas")
+BACKUP_ROOTS = ("refs", "objects", "files", "deltas", "blocks")
 
 
 def backup_members(store):
@@ -32,10 +33,20 @@ def backup_members(store):
 
 
 def create_backup(store, destination):
-    store, destination = Path(store).resolve(), Path(destination).resolve()
+    from store_lock import locked
+    if not Path(store).is_dir():
+        raise FileNotFoundError(store)
+    with locked(store):
+        return _create_backup(store, destination)
+
+
+def _create_backup(store, destination):
+    store, destination = Path(store).resolve(), Path(destination).absolute()
+    if not store.is_dir():
+        raise FileNotFoundError(store)
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"backup destination already exists: {destination}")
-    if destination.parent == store or store in destination.parents:
+    if destination.parent.resolve().is_relative_to(store):
         raise ValueError("backup destination must be outside the store")
     destination.parent.mkdir(parents=True, exist_ok=True)
     previous_root = execsnap.ROOT
@@ -57,7 +68,7 @@ def create_backup(store, destination):
                 info = tarfile.TarInfo("manifest.json")
                 info.size, info.mode, info.mtime = len(payload), 0o600, int(time.time())
                 tar.addfile(info, io.BytesIO(payload))
-            archive.replace(destination)
+            os.link(archive, destination)
     finally:
         execsnap.ROOT = previous_root
     return {"destination": str(destination), "files": len(manifest), "bytes": destination.stat().st_size}
@@ -67,6 +78,8 @@ def main():
     parser = argparse.ArgumentParser(description="Create a verified offline ExecSnap store backup")
     parser.add_argument("destination", help="new .tar.gz file outside the ExecSnap store")
     args = parser.parse_args()
+    if not execsnap.ROOT.is_dir():
+        parser.error(f"store does not exist: {execsnap.ROOT}")
     lock = ServiceLock(execsnap.ROOT / "service.lock")
     lock.acquire()
     print(json.dumps(create_backup(execsnap.ROOT, args.destination), indent=2))
