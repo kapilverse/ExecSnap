@@ -81,3 +81,5 @@ The native tests verified three separately owned restored executions with preser
 Portable tests cover concurrent scheduling claims, idempotent requests, placement/capacity checks, stale and foreign ownership reports, explicit fencing confirmation, coordinator identity persistence, token scoping, CLI enrollment/submission/cancellation, and supervisor lease/outcome failure handling. See PHASE7.md for operational commands and scope.
 
 The native tests used separate local diagnostic stores. Test workloads and agents were stopped, and the disposable VMs were shut down after the run. The Phase 3 standalone acceptance test remains deferred.
+
+The final Phase 7 regression suite ran 108 tests per platform. Windows passed 103 with five platform-dependent skips. WSL2 Linux passed 107 with one skip. No test failures remained. The agent tests also verified that a slow catalog scan leaves heartbeats responsive, changed checkpoint identities are rejected before launch, and lease expiry tears down the namespace even when recording diagnostics fails.
