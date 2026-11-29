@@ -92,6 +92,12 @@ class Agent:
                 return {"id": task["id"], "fence": task["fence"], "state": "unknown",
                         "error": "local execution ownership metadata differs"}
             if execsnap.branch_alive(record):
+                if record.get('release_file') and record.get('state') == 'starting':
+                    return None  # The launcher has not persisted the supervisor's paused acknowledgement.
+                if record.get('state') == 'prepared':
+                    if distributed_runtime.state(record['workload_pid']) in (b'T', b't'):
+                        return {'id': task['id'], 'fence': task['fence'], 'state': 'prepared'}
+                    execsnap.write_runtime(path, {**record, 'state': 'running'})
                 return {"id": task["id"], "fence": task["fence"], "state": "running"}
         child = self.processes.get(task["id"])
         launching = child is not None and child.poll() is None
@@ -102,7 +108,7 @@ class Agent:
                 launching = False
         if launching:
             return None
-        if record and record.get("state") in ("running", "failed"):
+        if record and record.get("state") in ("prepared", "running", "failed"):
             if record["state"] == "failed":
                 state, error = "failed", str(record.get("error", ""))[:512]
             else:
@@ -114,6 +120,14 @@ class Agent:
                 state = "completed" if result.get("exit_code") == 0 else "failed"
                 error = "" if state == "completed" else json.dumps(result)[:512]
             return {"id": task["id"], "fence": task["fence"], "state": state, "error": error}
+        if record is None and child is not None and child.poll() is not None:
+            # A live agent observed its own launcher exit before start_execution
+            # published a runtime reservation. No namespace could have launched:
+            # the reservation always precedes spawning the namespace supervisor.
+            task = {**task, 'phase': 'failed', 'error': f'launcher exited before runtime creation ({child.returncode})'}
+            self.save(task)
+        if record is None and task.get('phase') == 'failed':
+            return {'id': task['id'], 'fence': task['fence'], 'state': 'failed', 'error': task['error']}
         if task.get("phase") == "cancelled":
             return {"id": task["id"], "fence": task["fence"], "state": "completed"}
         # An interrupted launch with no durable runtime identity stays unresolved.
@@ -124,6 +138,8 @@ class Agent:
         task = {"id": job["id"], "fence": job["fence"], "session": self.session,
                 "run": job["request"]["run"], "phase": "reserved",
                 "lease_file": str(self.tasks_dir / (job["id"] + ".lease"))}
+        if job['request'].get('recovery'):
+            task['release_file'] = str(self.tasks_dir / (job['id'] + '-' + job['fence'] + '.release'))
         self.renew(task, deadline)
         self.save(task)
         if job["stop_requested"] or self.stopping:
@@ -143,7 +159,9 @@ class Agent:
             process = subprocess.Popen(
                 [sys.executable, str(Path(execsnap.__file__).resolve()), "migration-restore",
                  job["request"]["snapshot"], task["run"], "--lease-file", task["lease_file"],
-                 "--expected-identity", job["request"]["identity"]],
+                 "--expected-identity", job["request"]["identity"],
+                 *(['--release-file', task['release_file'], '--release-token', task['fence']]
+                   if task.get('release_file') else [])],
                 env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
         self.processes[task["id"]] = process
         task["launcher_pid"] = process.pid
@@ -215,6 +233,7 @@ class Agent:
         response = self.client.request("POST", f"/v1/nodes/{self.node}/heartbeat",
                                        {"session": self.session, "boot": self.boot,
                                         "catalog": {} if self.stopping else self.catalog, "reports": reports,
+                                        'capabilities': ['paused-group-restore-v1'],
                                         "checkpoint_reports": self.checkpoint_reports()})
         if self.cluster is not None and self.cluster != response["cluster"]:
             raise RuntimeError("coordinator identity changed; inspect node enrollment")
@@ -238,6 +257,9 @@ class Agent:
                 self.launch(job, deadline)
             elif task["fence"] == job["fence"]:
                 self.renew(task, 0 if job["stop_requested"] or self.stopping else deadline)
+                if (task.get('release_file') and job['id'] in response.get('release_jobs', [])
+                        and not job['stop_requested'] and not self.stopping and deadline > time.monotonic()):
+                    execsnap.write_runtime(Path(task['release_file']), {'token': task['fence']})
         self.checkpoint_actions(response.get("checkpoints", []))
 
     def stop(self):
