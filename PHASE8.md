@@ -86,4 +86,4 @@ sudo python3 tests/linux_coordination_smoke.py --checkpoint-test   --remote-node
 
 The native test verifies a committed group, its memory/filesystem identities and retention pins, workload progress after release, unsupported-IPC rejection with healthy-participant recovery, and coordinator restart while one participant is frozen. It also exercises Phase 7 agent-loss and coordinator-outage fencing.
 
-This phase uses one durable coordinator and the current isolated single-process Linux execution profile. Coordinated distributed rollback and branching are Phase 9. The standalone Phase 3 native trial remains deferred.
+This phase uses one durable coordinator and the current isolated single-process Linux execution profile. See PHASE9.md for coordinated distributed rollback and branching. New captures also bind a migration compatibility profile and execution identity for group recovery; older sets remain readable but require a new capture to use Phase 9. The standalone Phase 3 native trial remains deferred.
