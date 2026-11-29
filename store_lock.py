@@ -1,8 +1,10 @@
 """Serialize normal CLI, service and backup operations against one store."""
 from contextlib import contextmanager
+import errno
 import os
 from pathlib import Path
 import threading
+import time
 
 _THREADS = threading.RLock()
 _HELD = threading.local()
@@ -28,7 +30,16 @@ def locked(store):
                     handle.write(b"0")
                     handle.flush()
                 handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                # LK_LOCK gives up after ten attempts. Match flock's blocking
+                # semantics even when another operation takes longer.
+                while True:
+                    try:
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                            raise
+                        time.sleep(0.02)
             _HELD.paths = held | {path}
             try:
                 yield
