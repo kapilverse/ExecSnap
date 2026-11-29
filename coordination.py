@@ -286,6 +286,22 @@ class Coordinator:
             self._expire(connection)
             return [self._job(row) for row in connection.execute("SELECT * FROM jobs ORDER BY created,id")]
 
+    def lookup_request(self, kind, key):
+        """Read-only reconciliation of an operation after a lost create response."""
+        name(key)
+        tables = {'jobs': 'jobs', 'checkpoints': 'checkpoint_sets', 'recoveries': 'recovery_sets'}
+        if kind not in tables:
+            raise ValueError('unknown request kind')
+        with self.transaction() as connection:
+            self._expire(connection)
+            row = connection.execute('SELECT * FROM ' + tables[kind] + ' WHERE request_key=?', (key,)).fetchone()
+            if row is None:
+                return None
+            if kind == 'jobs':
+                return self._job(row)
+            manager = self.checkpoints if kind == 'checkpoints' else self.recoveries
+            return manager._item(connection, row)
+
     def history(self, job):
         name(job)
         with self.connect() as connection:
