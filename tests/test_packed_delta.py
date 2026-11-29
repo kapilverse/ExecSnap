@@ -83,7 +83,7 @@ class PackedDeltaTests(unittest.TestCase):
         self.assertEqual(report["revision"]["files_object"], meta["files_object"])
         baseline, candidate = report["baseline"], report["candidate"]
         self.assertEqual(baseline["archive_layout"], {"version": 1, "payload_members": 2, "changed_bytes": 8192})
-        self.assertEqual(candidate["archive_layout"], {"version": 2, "payload_members": 1, "changed_bytes": 8192})
+        self.assertEqual(candidate["archive_layout"], {"version": 3, "payload_members": 1, "changed_bytes": 8192})
         self.assertEqual(len(candidate["samples"]), 2)
         paired = [a["reconstruct_ms"] - b["reconstruct_ms"]
                   for a, b in zip(baseline["samples"], candidate["samples"])]
@@ -133,7 +133,7 @@ class PackedDeltaTests(unittest.TestCase):
         execsnap.save_delta("dirs", "base", self.images, self.files, meta)
         verified = execsnap.check_delta("dirs")
         self.assertEqual(verified["files_object"], meta["files_object"])
-        self.assertEqual(verified["archive_layout"], {"version": 2, "payload_members": 0, "changed_bytes": 0})
+        self.assertEqual(verified["archive_layout"], {"version": 3, "payload_members": 0, "changed_bytes": 0})
 
     def test_failed_repack_verification_publishes_nothing(self):
         self.write_legacy()
