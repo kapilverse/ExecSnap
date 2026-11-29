@@ -18,8 +18,21 @@ def changed_packs(current, old, block_size):
     ranges = []
     offset = 0
     changed_end = 0
-    while chunk := current.read(block_size):
-        if chunk != old.read(block_size):
+    # Compare large equal windows in C; inspect individual blocks only when
+    # a window differs. Keep the existing on-disk pack layout unchanged.
+    window_size = max(block_size, 65536 // block_size * block_size)
+    while window := current.read(window_size):
+        previous = old.read(window_size)
+        if window == previous:
+            offset += len(window)
+            continue
+        changed_blocks = 0
+        for start in ((0,) if window_size == block_size else range(0, len(window), block_size)):
+            chunk = window if window_size == block_size else window[start:start + block_size]
+            if chunk == (previous if window_size == block_size else previous[start:start + block_size]):
+                offset += len(chunk)
+                continue
+            changed_blocks += 1
             if len(payload) + len(chunk) > PACK_BYTES:
                 yield ranges, payload
                 ranges, payload = [], bytearray()
@@ -29,7 +42,22 @@ def changed_packs(current, old, block_size):
                 ranges.append([offset, len(chunk)])
             payload.extend(chunk)
             changed_end = offset + len(chunk)
-        offset += len(chunk)
+            offset += len(chunk)
+        # Dense rewrites benefit from the simpler streaming block loop.
+        if changed_blocks * block_size > len(window) // 2:
+            while chunk := current.read(block_size):
+                if chunk != old.read(block_size):
+                    if len(payload) + len(chunk) > PACK_BYTES:
+                        yield ranges, payload
+                        ranges, payload = [], bytearray()
+                    if ranges and changed_end == offset:
+                        ranges[-1][1] += len(chunk)
+                    else:
+                        ranges.append([offset, len(chunk)])
+                    payload.extend(chunk)
+                    changed_end = offset + len(chunk)
+                offset += len(chunk)
+            break
     if payload:
         yield ranges, payload
 
