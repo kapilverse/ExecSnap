@@ -101,11 +101,14 @@ def restore(args, engine):
     path = engine.ROOT / "runs" / (args.run + ".json")
     if path.exists():
         record = json.loads(path.read_text())
+        lease = getattr(args, "lease_file", None)
+        if lease is not None and record.get("lease_file") != str(Path(lease).resolve(strict=True)):
+            raise RuntimeError("destination belongs to a different ownership lease")
         if record.get("state") == "running" and engine.branch_alive(record):
             print(f"migration destination already running: {args.run}")
             return
         raise RuntimeError("destination attempt already recorded; inspect status and use a fresh run name")
-    engine.start_execution(SimpleNamespace(name=args.run))
+    engine.start_execution(SimpleNamespace(name=args.run, lease_file=getattr(args, "lease_file", None)))
 
 
 def register(sub, engine):
@@ -130,6 +133,7 @@ def register(sub, engine):
                 parser.add_argument("destination")
             elif name == "migration-restore":
                 parser.add_argument("run")
+                parser.add_argument("--lease-file", help="local coordinator-agent ownership lease")
             elif name == "migration-resume":
                 parser.add_argument("--destination-stopped", required=True, action="store_true")
         parser.set_defaults(fn=fn)
