@@ -172,8 +172,8 @@ def release(engine, task, path, resume):
             # A killed dump launcher may leave CRIU running. Tear down the namespace.
             owned = False
         if not resume or not owned:
-            engine.write_runtime(Path(journal["lease_file"]),
-                                 {"boot": journal["identity"]["boot"], "deadline": 0})
+            # A later heartbeat must not undo this local fencing decision.
+            send(record, signal.SIGKILL)
             return False
         if state(record["workload_pid"]) in (b"T", b"t"):
             send(record, signal.SIGCONT)
@@ -214,7 +214,12 @@ def handle(engine, task, command, directory, stopping=False):
                                env=env, check=True, timeout=max(5, min(3600, command["remaining_seconds"] + 5)),
                                stdin=subprocess.DEVNULL, stdout=log, stderr=log)
         except subprocess.TimeoutExpired:
-            engine.write_runtime(Path(task["lease_file"]), {"boot": engine.branch_runtime.identity(os.getpid())["boot"], "deadline": 0})
+            journal = json.loads(path.read_text())
+            record = json.loads((engine.ROOT / "runs" / (name(journal["run"]) + ".json")).read_text())
+            if record.get("identity") != journal["identity"]:
+                raise ValueError("checkpoint timeout participant generation changed")
+            if engine.branch_alive(record):
+                send(record, signal.SIGKILL)
             raise
 
 
