@@ -23,13 +23,20 @@ enable the provided mTLS directives and restrict the firewall to the proxy.
 3. Create `/var/lib/execsnap`, `/var/log/execsnap`, and `/etc/execsnap` with
    root ownership. Create a random token with `umask 077; openssl rand -hex 32
    > /etc/execsnap/api.token`.
-4. Copy `deploy/execsnap.service` to `/etc/systemd/system/`, adapt its paths if
+4. Copy `deploy/execsnap.service` and `deploy/execsnap-worker.service` to `/etc/systemd/system/`, adapt their paths if
    needed, then run `systemctl daemon-reload && systemctl enable --now execsnap`.
 5. Run `curl http://127.0.0.1:8787/healthz`, then call authenticated `/readyz`.
 6. Before admitting an application, run `sudo python3 tests/linux_smoke.py` on
    this exact host and retain its printed diagnostics path.
 
 ## Release acceptance gate
+
+The packaged API runs with systemd filesystem and execution restrictions. A
+separate root worker reads queued requests from the same SQLite ledger, holds
+the store lock, and runs CRIU in the host mount namespace. Keep the ledger,
+store, application code, and both unit files writable only by trusted
+administrators. Stopping the API unit also stops its worker. Both units must
+use the same store and database when overriding the defaults.
 
 Run the automated acceptance script after each deployment or CRIU/kernel
 upgrade. It checks root execution, CRIU, service state, token permissions,
