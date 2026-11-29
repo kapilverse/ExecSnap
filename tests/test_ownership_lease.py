@@ -44,3 +44,10 @@ class OwnershipLeaseTests(unittest.TestCase):
             branch_runtime.write_outcome(work, {"reason": "lease_expired", "exit_code": 70})
             self.assertEqual(json.loads((work / "outcome.json").read_text())["exit_code"], 0)
             self.assertEqual([path.name for path in work.iterdir()], ["outcome.json"])
+
+
+    def test_watchdog_exits_even_when_diagnostic_output_fails(self):
+        with patch.object(branch_runtime, "check_lease", side_effect=RuntimeError("expired")),                 patch("builtins.print", side_effect=OSError("disk full")),                 patch.object(branch_runtime.os, "_exit", side_effect=SystemExit) as terminate:
+            with self.assertRaises(SystemExit):
+                branch_runtime.watch_lease("lease", Path("work"))
+            terminate.assert_called_once_with(70)
