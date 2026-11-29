@@ -169,3 +169,33 @@ class CoordinatorHTTPTests(unittest.TestCase):
         with self.assertRaises(APIError) as failure:
             admin.request("POST", "/v1/jobs", {"request": {**request, "run": "other"}, "key": "one"})
         self.assertEqual(failure.exception.status, 409)
+
+
+    def test_administrative_cli_round_trip(self):
+        import os
+        import subprocess
+        import sys
+        import execsnap
+        root = self.coordinator.database.parent
+        token = root / "admin.token"
+        token.write_text("a" * 48)
+        token.chmod(0o600)
+        store = root / "store"
+        refs = store / "refs"
+        refs.mkdir(parents=True)
+        (refs / "base").write_text(json.dumps(
+            {"object": "a" * 64, "files_object": "b" * 64, "files_source": "/srv/app",
+             "migration_profile": {"version": 1}}))
+        def cli(action, *arguments):
+            result = subprocess.run([sys.executable, str(Path(execsnap.__file__)), action, *arguments,
+                                     "--url", self.url, "--token-file", str(token)],
+                                    env=dict(os.environ, EXECSNAP_STORE=str(store)),
+                                    capture_output=True, text=True, check=True)
+            return json.loads(result.stdout)
+        created = cli("cluster-node-add", "cli-node", "--node-token-file", str(root / "node.token"))
+        self.assertEqual(created["enrolled"], "cli-node")
+        self.assertEqual(cli("cluster-node-add", "cli-node", "--node-token-file", str(root / "node.token")), created)
+        submitted = cli("cluster-submit", "base", "cli-run")
+        self.assertEqual(cli("cluster-submit", "base", "cli-run")["id"], submitted["id"])
+        cli("cluster-cancel", submitted["id"])
+        self.assertEqual(cli("cluster-jobs")["jobs"][0]["state"], "cancelled")
