@@ -64,3 +64,20 @@ CRIU 4.2 was built from upstream tag v4.2, commit 3c7d4fa013297b431da48eff821db7
 Test containers were removed by the acceptance harness. The test daemons and VMs were stopped after validation. Diagnostic stores and logs remain outside the repository. No project release archive was produced during this work.
 
 The standalone Phase 3 acceptance test remains deferred.
+
+
+## Phase 7 multi-node coordination
+
+The coordinator/agent implementation passed the native coordination acceptance test with CRIU 4.2. The final cross-host run used two QEMU/KVM Ubuntu 24.04 guests with kernel 6.8.0-147-generic, separate boot identities and writable disks on one physical host. The coordinator and node-a ran on the source guest. Node-b communicated through an SSH tunnel from the second guest.
+
+```bash
+sudo python3 tests/linux_coordination_smoke.py
+# On the source of two prepared Linux hosts, with the project on both.
+sudo python3 tests/linux_coordination_smoke.py   --remote-node root@destination --remote-project /opt/execsnap
+```
+
+The native tests verified three separately owned restored executions with preserved memory, independent cancellation, agent-loss fencing, same-boot agent restart, coordinator restart and coordinator-outage fencing. Unknown ownership stayed reserved until reconciliation. Cancellation, normal exit and lease expiry have distinct terminal outcomes. The cross-host run exposed and verified a fix for loopback initialization during a fresh CRIU kernel probe.
+
+Portable tests cover concurrent scheduling claims, idempotent requests, placement/capacity checks, stale and foreign ownership reports, explicit fencing confirmation, coordinator identity persistence, token scoping, CLI enrollment/submission/cancellation, and supervisor lease/outcome failure handling. See PHASE7.md for operational commands and scope.
+
+The native tests used separate local diagnostic stores. Test workloads and agents were stopped, and the disposable VMs were shut down after the run. The Phase 3 standalone acceptance test remains deferred.
