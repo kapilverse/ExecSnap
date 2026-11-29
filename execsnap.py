@@ -288,6 +288,9 @@ def checkpoint(args):
         checkpoint_proof = getattr(args, "checkpoint_proof", None)
         if checkpoint_proof is not None:
             (tmp / "execsnap-group.json").write_text(json.dumps(checkpoint_proof, sort_keys=True))
+        captured_profile = getattr(args, 'captured_migration_profile', None)
+        if captured_profile is not None:
+            (tmp / 'migration-profile.json').write_text(json.dumps(captured_profile, sort_keys=True))
         if previous is not None:
             precopy.materialize(tmp, previous)
         if not (tmp / "inventory.img").is_file() or (tmp / "inventory.img").stat().st_size == 0:
@@ -313,7 +316,7 @@ def checkpoint(args):
         else:
             publish_object(tmp, target)
         metadata = {"object": key, "pid": args.pid, "created_at": time.time()}
-        if migration:
+        if migration or captured_profile is not None:
             metadata["migration_profile"] = json.loads((target / "migration-profile.json").read_text())
         if checkpoint_proof is not None:
             metadata["distributed_checkpoint"] = checkpoint_proof
@@ -357,6 +360,9 @@ def checkpoint_branch(args):
                                  incremental=getattr(args, "incremental", False))
     options.keep_stopped = getattr(args, "keep_stopped", False)
     options.checkpoint_proof = getattr(args, "checkpoint_proof", None)
+    if options.checkpoint_proof is not None:
+        import migration_compat
+        options.captured_migration_profile = migration_compat.capture_group_profile(run)
     if run.get("isolation_mode") == "independent":
         procfd = os.open(f"/proc/{pid}", os.O_DIRECTORY)
         try:
@@ -773,6 +779,16 @@ def start_execution(args):
     if lease_file is not None:
         lease_file = str(Path(lease_file).resolve(strict=True))
         branch_runtime.check_lease(lease_file)
+    release_file = getattr(args, 'release_file', None)
+    release_token = getattr(args, 'release_token', None)
+    if release_file is not None:
+        from coordination import name
+        name(release_token)
+        release_file = Path(release_file).absolute()
+        if (lease_file is None or release_file.parent.resolve(strict=True) != Path(lease_file).parent
+                or release_file.exists() or release_file.is_symlink()):
+            raise ValueError('group release file must be new and beside its ownership lease')
+        release_file = str(release_file)
     target = Path(ref["files_source"])
     if (not target.is_absolute() or target.resolve(strict=True) != target or not target.is_dir()
             or target == ROOT or target in ROOT.parents or ROOT in target.parents):
@@ -790,6 +806,8 @@ def start_execution(args):
     # An immutable branch name gets one execution attempt. Concurrent starts lose here.
     if lease_file is not None:
         record["lease_file"] = lease_file
+    if release_file is not None:
+        record.update(release_file=release_file, release_token=release_token)
     record["launcher"] = os.getpid()
     record["launcher_identity"] = branch_runtime.identity(os.getpid())
     try:
@@ -815,7 +833,7 @@ def start_execution(args):
                     ["unshare", "--mount", "--propagation", "private", "--pid", "--fork",
                      "--kill-child", "--mount-proc", "--net", "--ipc", "--", sys.executable,
                      str(Path(branch_runtime.__file__).resolve()), str(work), str(target), str(procfd),
-                     *([lease_file] if lease_file else [])],
+                     *([lease_file, release_file, release_token] if release_file else [lease_file] if lease_file else [])],
                     pass_fds=(procfd,), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
                     start_new_session=True)
         finally:
@@ -837,12 +855,16 @@ def start_execution(args):
         caller = branch_runtime.identity(os.getpid())
         if any(identity[key] == caller[key] for key in ("pid_ns", "mount_ns")):
             raise RuntimeError("restored workload shares host namespaces")
-        record.update(workload_pid=pid, identity=identity, state="running")
+        record.update(workload_pid=pid, identity=identity, state="starting" if release_file else "running")
         write_runtime(path, record)
-        process.stdin.write(b"resume\n")
+        process.stdin.write(b"prepare\n" if release_file else b"resume\n")
         process.stdin.flush()
-        if not select.select([process.stdout], [], [], 5)[0] or process.stdout.readline() != b"resumed\n":
+        expected_reply = b'prepared\n' if release_file else b'resumed\n'
+        if not select.select([process.stdout], [], [], 5)[0] or process.stdout.readline() != expected_reply:
             raise RuntimeError("supervisor did not confirm branch resume")
+        if release_file:
+            record['state'] = 'prepared'
+            write_runtime(path, record)
     except BaseException as exc:
         if process is not None and process.poll() is None:
             process.kill()  # unshare --kill-child tears down the private namespace.
@@ -938,14 +960,14 @@ def stop_run(args):
     _, data = run_metadata(args.name)
     pid = data.get("workload_pid", data.get("pid"))
     if data.get("isolation_mode") == "independent":
-        if data.get("state") == "running" and branch_alive(data):
+        if data.get("state") in ("prepared", "running") and branch_alive(data):
             try:
                 fd = os.pidfd_open(pid)
             except ProcessLookupError:
                 return
             try:
                 if branch_alive(data):
-                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+                    signal.pidfd_send_signal(fd, signal.SIGKILL if data.get('state') == 'prepared' else signal.SIGTERM)
             except ProcessLookupError:
                 pass
             finally:
