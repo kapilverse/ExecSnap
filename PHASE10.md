@@ -199,7 +199,9 @@ the same UID idempotency protocol. High availability is Phase 11.
 python3 -m unittest discover -s tests -q
 
 # Dedicated disposable kind cluster, never an existing production context.
-kind create cluster --name execsnap-phase10 --image kindest/node:v1.35.0
+docker build -f deploy/kubernetes/Dockerfile -t execsnap:phase10 .
+export KUBECONFIG=/tmp/execsnap-phase10.kubeconfig
+kind create cluster --name execsnap-phase10 --image kindest/node:v1.35.0 --kubeconfig "$KUBECONFIG"
 kind load docker-image execsnap:phase10 --name execsnap-phase10
 python3 tests/linux_kubernetes_smoke.py --context kind-execsnap-phase10
 
