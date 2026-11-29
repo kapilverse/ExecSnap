@@ -77,8 +77,8 @@ def watch_lease(path, work):
         try:
             check_lease(path)
         except (OSError, ValueError, RuntimeError, AttributeError):
-            print("execution ownership lease expired; tearing down namespace", file=sys.stderr, flush=True)
             try:
+                print("execution ownership lease expired; tearing down namespace", file=sys.stderr, flush=True)
                 write_outcome(work, {"reason": "lease_expired", "exit_code": 70})
             finally:
                 os._exit(70)
