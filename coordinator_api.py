@@ -114,6 +114,10 @@ def make_handler(coordinator, admin_token):
                 raise Unauthorized("invalid administrator credentials")
             if method == "GET" and self.path == "/v1/nodes":
                 return {"cluster": coordinator.cluster_id(), "nodes": coordinator.list_nodes()}
+            if method == "GET" and len(parts) == 4 and parts[1:3] == ["v1", "checkpoints"]:
+                return coordinator.checkpoints.get(parts[3])
+            if method == "GET" and self.path == "/v1/checkpoints":
+                return {"checkpoints": coordinator.checkpoints.list()}
             if method == "GET" and self.path == "/v1/jobs":
                 return {"cluster": coordinator.cluster_id(), "jobs": coordinator.list_jobs()}
             if method == "GET" and len(parts) == 5 and parts[1:3] == ["v1", "jobs"] and parts[4] == "history":
@@ -124,6 +128,12 @@ def make_handler(coordinator, admin_token):
             if self.path == "/v1/nodes":
                 coordinator.add_node(request["node"], request["token"], request["capacity"], request.get("labels", {}))
                 return {"enrolled": request["node"]}
+            if self.path == "/v1/checkpoints":
+                return coordinator.checkpoints.create(request["name"], request["jobs"],
+                                                      request["key"], request.get("timeout", 120))
+            if len(parts) == 5 and parts[1:3] == ["v1", "checkpoints"] and parts[4] == "abort":
+                coordinator.checkpoints.abort(parts[3])
+                return {"abort_requested": parts[3]}
             if self.path == "/v1/jobs":
                 return coordinator.submit(request["request"], request["key"])
             if len(parts) == 5 and parts[1:3] == ["v1", "jobs"]:
