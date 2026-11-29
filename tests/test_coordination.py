@@ -199,3 +199,52 @@ class CoordinatorHTTPTests(unittest.TestCase):
         self.assertEqual(cli("cluster-submit", "base", "cli-run")["id"], submitted["id"])
         cli("cluster-cancel", submitted["id"])
         self.assertEqual(cli("cluster-jobs")["jobs"][0]["state"], "cancelled")
+
+
+    def test_checkpoint_cli_exports_only_a_committed_manifest(self):
+        import os
+        import subprocess
+        import sys
+        import execsnap
+        root = self.coordinator.database.parent
+        token = root / "admin.token"
+        token.write_text("a" * 48)
+        token.chmod(0o600)
+        self.coordinator.add_node("node-b", "b" * 48, 1, {})
+        jobs, owned = [], {}
+        for node in ("node-a", "node-b"):
+            job = self.coordinator.submit(
+                {"snapshot": "base", "identity": IDENTITY, "run": node, "node": node}, node)
+            jobs.append(job["id"])
+            body = {"session": node, "boot": node, "catalog": {"base": IDENTITY}, "reports": []}
+            member = self.coordinator.heartbeat(node, body)["jobs"][0]
+            owned[node] = body
+            self.coordinator.heartbeat(node, {**body, "reports": [
+                {"id": member["id"], "fence": member["fence"], "state": "running"}]})
+        def cli(action, *arguments, check=True):
+            return subprocess.run([sys.executable, str(Path(execsnap.__file__)), action, *arguments,
+                                   "--url", self.url, "--token-file", str(token)],
+                                  env=dict(os.environ, EXECSNAP_STORE=str(root / "admin-store")),
+                                  capture_output=True, text=True, check=check)
+        created = json.loads(cli("cluster-checkpoint", "batch", *jobs).stdout)
+        manifest = root / "manifest.json"
+        failed = cli("cluster-checkpoint-manifest", created["id"], "--output", str(manifest), check=False)
+        self.assertEqual(failed.returncode, 1)
+        self.assertFalse(manifest.exists())
+        commands = {}
+        for node, body in owned.items():
+            commands[node] = self.coordinator.heartbeat(node, body)["checkpoints"][0]
+        for node, command in commands.items():
+            report = {field: command[field] for field in ("checkpoint", "job", "fence")}
+            self.coordinator.heartbeat(node, {**owned[node], "checkpoint_reports": [{**report, "state": "frozen"}]})
+        for node, command in commands.items():
+            report = {field: command[field] for field in ("checkpoint", "job", "fence")}
+            self.coordinator.heartbeat(node, {**owned[node], "checkpoint_reports": [{
+                **report, "state": "prepared", "artifact": {
+                    "snapshot": command["snapshot"], "object": "b" * 64, "files_object": "c" * 64}}]})
+        exported = json.loads(cli("cluster-checkpoint-manifest", created["id"], "--output", str(manifest)).stdout)
+        self.assertEqual(json.loads(manifest.read_text()), exported)
+        self.assertEqual(len(exported["manifest"]["participants"]), 2)
+        original = manifest.read_bytes()
+        self.assertEqual(cli("cluster-checkpoint-manifest", created["id"], "--output", str(manifest), check=False).returncode, 1)
+        self.assertEqual(manifest.read_bytes(), original)
