@@ -18,6 +18,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -48,7 +49,7 @@ class Settings:
 
 class OperationStore:
     """SQLite-backed operation ledger; safe to reopen after service restart."""
-    def __init__(self, database):
+    def __init__(self, database, *, recover_running=True):
         self.database = Path(database)
         self.database.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
@@ -67,8 +68,9 @@ class OperationStore:
             connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS operations_idempotency_key "
                                "ON operations(idempotency_key) WHERE idempotency_key IS NOT NULL")
             # A restarted daemon never resumes a possibly half-completed CRIU action.
-            connection.execute("UPDATE operations SET state='failed', finished_at=?, error=? WHERE state='running'",
-                               (time.time(), "service restarted while operation was running"))
+            if recover_running:
+                connection.execute("UPDATE operations SET state='failed', finished_at=?, error=? WHERE state='running'",
+                                   (time.time(), "service restarted while operation was running"))
 
     def _connect(self):
         return sqlite3.connect(self.database, timeout=30, isolation_level=None)
@@ -289,7 +291,7 @@ def make_handler(settings, operations, worker, token):
                 if key is not None and (not 1 <= len(key) <= 128 or not key.replace("-", "").replace("_", "").isalnum()):
                     raise ValueError("Idempotency-Key must contain 1-128 letters, digits, hyphens, or underscores")
                 operation_id, created = operations.create(kind, request, idempotency_key=key)
-                if created:
+                if created and worker is not None:
                     worker.submit(operation_id)
                 item = operations.get(operation_id)
                 self._send(HTTPStatus.ACCEPTED, {"id": operation_id, "state": item["state"], "deduplicated": not created})
@@ -338,6 +340,12 @@ def validate_request(request):
 
 
 def run_operation(operations, operation_id, request):
+    from store_lock import locked
+    with locked(execsnap.ROOT):
+        return _run_operation(operations, operation_id, request)
+
+
+def _run_operation(operations, operation_id, request):
     operations.transition(operation_id, "running")
     try:
         if request["kind"] == "verify":
@@ -381,6 +389,7 @@ def configure_logging(path):
 def main():
     parser = argparse.ArgumentParser(description="ExecSnap single-host control plane")
     parser.add_argument("--host"); parser.add_argument("--port", type=int)
+    parser.add_argument("--role", choices=("combined", "api", "worker"), default="combined")
     args = parser.parse_args()
     settings = Settings.from_environment()
     if args.host: settings.host = args.host
@@ -389,13 +398,27 @@ def main():
         parser.error("refusing non-loopback bind; place TLS and access control at a reverse proxy")
     configure_logging(settings.log_file)
     execsnap.ROOT = settings.store
-    lock = ServiceLock(settings.store / "service.lock"); lock.acquire()
-    token = load_token(settings.token_file)
+    if args.role != "api":
+        lock = ServiceLock(settings.store / "service.lock")
+        lock.acquire()
     problems = readiness(settings)
     if problems:
         parser.error("; ".join(problems))
-    operations = OperationStore(settings.database)
-    worker = OperationWorker(operations)
+    operations = OperationStore(settings.database, recover_running=args.role != "api")
+    if args.role == "worker":
+        address = os.environ.get("NOTIFY_SOCKET")
+        if address:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+                notify.sendto(b"READY=1", address.replace("@", "\0", 1) if address.startswith("@") else address)
+        while True:
+            pending = operations.queued_ids()
+            if not pending:
+                time.sleep(0.25)
+            for operation_id in pending:
+                item = operations.get(operation_id)
+                run_operation(operations, operation_id, item["request"])
+    token = load_token(settings.token_file)
+    worker = OperationWorker(operations) if args.role == "combined" else None
     server = ThreadingHTTPServer((settings.host, settings.port), make_handler(settings, operations, worker, token))
     logging.info("service_started", extra={"event": "service_started", "detail": f"{settings.host}:{settings.port}"})
     server.serve_forever()
