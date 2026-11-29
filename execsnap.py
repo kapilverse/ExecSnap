@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Small Linux CRIU checkpoint store. Run with sufficient checkpoint privileges."""
 import argparse
+import branch_runtime
 import hashlib
 import json
 import os
@@ -37,6 +38,28 @@ def snapshot_path(name):
     return ROOT / "refs" / name
 
 
+def sync_directory(path):
+    if os.name != "posix":
+        return
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def publish_object(staged, target):
+    # Flush children before their directory entries, then persist the rename.
+    if os.name == "posix":
+        for directory, _, files in os.walk(staged, topdown=False):
+            for name in files:
+                with (Path(directory) / name).open("rb") as image:
+                    os.fsync(image.fileno())
+            sync_directory(directory)
+    staged.rename(target)
+    sync_directory(target.parent)
+
+
 def publish_ref(name, data):
     target = snapshot_path(name)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -50,7 +73,10 @@ def publish_ref(name, data):
             file.flush()
             os.fsync(file.fileno())
         # Publish a complete file atomically, failing if the name already exists.
+        sync_directory(ROOT)
+        sync_directory(ROOT.parent)
         os.link(path, target)
+        sync_directory(target.parent)
     finally:
         Path(path).unlink(missing_ok=True)
 
@@ -175,7 +201,7 @@ def store_files_tree(source):
             if files_digest(target, key) != key:
                 raise ValueError("existing filesystem object is corrupt")
         else:
-            tmp.rename(target)
+            publish_object(tmp, target)
         return key
     finally:
         if tmp.exists():
@@ -189,6 +215,22 @@ def checkpoint(args):
         raise RuntimeError("checkpoint requires Linux")
     if shutil.which("criu") is None:
         raise RuntimeError("CRIU is required: install criu on Linux")
+    rounds = getattr(args, "pre_dump_rounds", 0)
+    if type(rounds) is not int or not 0 <= rounds <= 8:
+        raise ValueError("--pre-dump-rounds must be between 0 and 8")
+    if rounds and getattr(args, "namespace_dir", None):
+        raise ValueError("pre-copy requires a host-namespace workload")
+    parent = getattr(args, "parent", None)
+    if parent and not getattr(args, "live_workspace", None):
+        if not getattr(args, "branch_files", None):
+            raise ValueError("--parent requires --branch-files")
+        base, _, _ = delta_parent(parent)
+        args.original = str(Path(args.branch_files).resolve(strict=True))
+        if base.get("files_source") != args.original:
+            raise ValueError("incremental checkpoint data path differs from parent")
+        args.incremental = True
+        if delta_path(args.name).exists():
+            raise FileExistsError("delta already exists")
     ref = snapshot_path(args.name)
     ref.parent.mkdir(parents=True, exist_ok=True)
     if ref.exists():
@@ -198,22 +240,59 @@ def checkpoint(args):
     tmp = Path(tempfile.mkdtemp(prefix="dump-", dir=staging))
     try:
         work = work_directory("dump-")
-        backend = "criu"
+        backend = ["criu"]
         extra = []
         live = getattr(args, "live_workspace", None)
+        if getattr(args, "branch_files", None):
+            live = Path(args.branch_files).resolve(strict=True)
+            if not live.is_dir() or live == ROOT or ROOT in live.parents or live in ROOT.parents:
+                raise ValueError("branch files must be a directory separate from the store")
+        elif getattr(args, "namespace_dir", None):
+            # nsenter pins the same proc directory used to identify this generation.
+            # Enter all four namespaces so child images can use the same start path.
+            ns = f"/proc/{os.getpid()}/fd/{args.namespace_dir}/ns"
+            backend = ["nsenter", f"--mount={ns}/mnt", f"--pid={ns}/pid",
+                       f"--net={ns}/net", f"--ipc={ns}/ipc", "--", "criu"]
+        elif live:
+            backend = ["criu-ns"]
+        migration = getattr(args, "migration", False)
+        capture_tree = getattr(args, "tree", False)
+        hook_commands = []
+        if migration:
+            import migration_compat
+            migration_compat.capture_profile(args.pid)
+            hook_commands.append(shlex.join([sys.executable, str(Path(migration_compat.__file__).resolve()),
+                                             str(args.pid), str(tmp / "migration-profile.json")]))
+        if capture_tree:
+            import process_tree
+            process_tree.describe(args.pid)
+            hook_commands.append(shlex.join([sys.executable, str(Path(process_tree.__file__).resolve()),
+                                             str(args.pid), str(tmp / "execsnap-tree.json")]))
         if live:
-            backend = "criu-ns"
             frozen = work / "frozen-files"
+            hook_commands.append(shlex.join(["cp", "-a", "--", str(live), str(frozen)]))
+        if hook_commands:
             hook = work / "capture-files"
             hook.write_text(
                 '#!/bin/sh\nset -eu\n[ "$CRTOOLS_SCRIPT_ACTION" = post-dump ] || exit 0\n'
-                + shlex.join(["cp", "-a", "--", str(live), str(frozen)]) + "\n")
+                + "\n".join(hook_commands) + "\n")
             hook.chmod(0o700)
             extra = ["--action-script", shlex.quote(str(hook))]
-        command(backend, "dump", "-t", str(args.pid), "-D", str(tmp), "-W", str(work),
-                "--shell-job", "--leave-running", *extra)
+        previous = None
+        if rounds:
+            import precopy
+            options, previous = precopy.prepare(sys.modules[__name__], args.pid, tmp, work, rounds)
+            extra.extend(options)
+        command(*backend, "dump", "-t", str(args.pid), "-D", str(tmp), "-W", str(work),
+                "--shell-job", "--leave-stopped" if migration else "--leave-running", *extra)
+        if previous is not None:
+            precopy.materialize(tmp, previous)
         if not (tmp / "inventory.img").is_file() or (tmp / "inventory.img").stat().st_size == 0:
             raise ValueError("CRIU produced no nonempty inventory.img; checkpoint rejected")
+        if migration:
+            state = Path(f"/proc/{args.pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[0]
+            if state not in (b"T", b"t"):
+                raise RuntimeError("migration source was not left stopped")
         key = digest(tmp)
         if live and getattr(args, "incremental", False):
             save_delta(args.name, args.parent, tmp, frozen, {
@@ -229,13 +308,18 @@ def checkpoint(args):
                 raise ValueError("existing snapshot object is corrupt; checkpoint rejected")
             shutil.rmtree(tmp)
         else:
-            tmp.rename(target)
+            publish_object(tmp, target)
         metadata = {"object": key, "pid": args.pid, "created_at": time.time()}
+        if migration:
+            metadata["migration_profile"] = json.loads((target / "migration-profile.json").read_text())
+        if capture_tree:
+            metadata["process_tree"] = json.loads((target / "execsnap-tree.json").read_text())
         if live:
             if not frozen.is_dir() or frozen.is_symlink():
                 raise ValueError("CRIU did not capture the frozen workspace")
-            metadata.update(files_object=store_files_tree(frozen), files_source=args.original,
-                            branched_from=args.parent)
+            metadata.update(files_object=store_files_tree(frozen), files_source=getattr(args, "original", str(live)))
+            if getattr(args, "parent", None):
+                metadata["branched_from"] = args.parent
         elif getattr(args, "files", None):
             metadata["files_object"] = capture_files(args.files)
             metadata["files_source"] = str(Path(args.files).resolve())
@@ -249,18 +333,39 @@ def checkpoint(args):
 def checkpoint_branch(args):
     snapshot_path(args.run)
     _, run = run_metadata(args.run)
-    if run.get("isolation_mode") != "criu-ns-pid-mount" or not run.get("workspace"):
+    if run.get("isolation_mode") == "independent":
+        if run.get("state") != "running" or not branch_alive(run):
+            raise ValueError("independent branch is not running")
+        source = Path(run["workspace_path"])
+    elif run.get("isolation_mode") != "criu-ns-pid-mount" or not run.get("workspace"):
         raise ValueError("a restored branch with an attached workspace is required")
-    source, _, _, _ = workspace_base(run["workspace"])
+    else:
+        source, _, _, _ = workspace_base(run["workspace"])
     parent = read_ref(run["snapshot"])
     original = parent.get("files_source")
     pid = run["workload_pid"]
     if (not original or original != run.get("workspace_target") or not process_alive(pid)
             or not workspace_visible(pid, source, Path(original))):
         raise ValueError("live branch workspace mount could not be verified")
-    checkpoint(argparse.Namespace(pid=pid, name=args.name, live_workspace=source,
-                                  original=original, parent=run["snapshot"],
-                                  incremental=getattr(args, "incremental", False)))
+    options = argparse.Namespace(pid=pid, name=args.name, live_workspace=source,
+                                 original=original, parent=run["snapshot"],
+                                 incremental=getattr(args, "incremental", False))
+    if run.get("isolation_mode") == "independent":
+        procfd = os.open(f"/proc/{pid}", os.O_DIRECTORY)
+        try:
+            if not branch_alive(run):
+                raise ValueError("branch identity changed")
+            status = Path(f"/proc/self/fd/{procfd}/status").read_text()
+            inner = [int(line.split()[-1]) for line in status.splitlines() if line.startswith("NSpid:")]
+            if len(inner) != 1 or inner[0] <= 1:
+                raise ValueError("cannot identify branch namespace PID")
+            options.pid = inner[0]
+            options.namespace_dir = procfd
+            checkpoint(options)
+        finally:
+            os.close(procfd)
+    else:
+        checkpoint(options)
 
 
 def delta_parent(name):
@@ -291,21 +396,34 @@ def verify_delta(args):
     print(json.dumps(check_delta(args.delta), indent=2))
 
 
-def write_checkpoint_archive(archive, parent, images, files, metadata):
+def write_checkpoint_archive(archive, parent, images, files, metadata, *, shared_blocks=False):
     from incremental import write_delta
     base, old_images, old_files = delta_parent(parent)
     header = {"parent": parent, "parent_images": base["object"],
               "parent_files": base["files_object"], "revision": metadata}
-    return write_delta(archive, {"images": (old_images, images), "files": (old_files, files)}, header)
+    return write_delta(archive, {"images": (old_images, images), "files": (old_files, files)}, header,
+                       ROOT / "blocks" if shared_blocks else None)
 
 
-def save_delta(name, parent, images, files, metadata):
+def publish_delta(archive, target):
+    if os.name == "posix":
+        with archive.open("rb") as completed:
+            os.fsync(completed.fileno())
+    sync_directory(ROOT)
+    os.link(archive, target)
+    sync_directory(target.parent)
+
+
+def save_delta(name, parent, images, files, metadata, *, shared_blocks=False):
     target = delta_path(name)
     target.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as staging:
         archive = Path(staging) / "delta.zip"
-        shared, changed = write_checkpoint_archive(archive, parent, images, files, metadata)
-        os.link(archive, target)
+        options = {"shared_blocks": True} if shared_blocks else {}
+        shared, changed = write_checkpoint_archive(archive, parent, images, files, metadata, **options)
+        with tempfile.TemporaryDirectory(dir=target.parent) as verify_work:
+            reconstruct_archive(archive, Path(verify_work))
+        publish_delta(archive, target)
     print(f"incremental {name}: reused {shared} bytes, stored {changed} changed bytes")
 
 
@@ -325,7 +443,7 @@ def reconstruct_archive(archive, work, *, timings=None):
         with zipfile.ZipFile(archive) as src:
             header = json.loads(src.read("header"))
             version = header["version"]
-            if type(version) is not int or version not in (1, ARCHIVE_VERSION):
+            if type(version) is not int or version not in (1, 2, 3, 4):
                 raise ValueError(f"unsupported delta version: {version}")
             base, old_images, old_files = delta_parent(header["parent"])
             if (header["parent_images"], header["parent_files"]) != (base["object"], base["files_object"]):
@@ -336,7 +454,19 @@ def reconstruct_archive(archive, work, *, timings=None):
             parent_done = time.perf_counter_ns()
             images.mkdir()
             files.mkdir()
-            copy_counts = expand_delta(src, version, {"images": (old_images, images), "files": (old_files, files)})
+            if version == 4:
+                from incremental import read_block
+                declared = header.get("blocks")
+                if not isinstance(declared, list) or len(declared) != len(set(declared)):
+                    raise ValueError("invalid shared delta block list")
+                used = {patch[0] for entry in json.loads(src.read("manifest"))
+                        if entry[3] is not None for patch in entry[3][1]}
+                if used != set(declared):
+                    raise ValueError("shared delta block list mismatch")
+                for member in declared:
+                    read_block(ROOT / "blocks", member)
+            copy_counts = expand_delta(src, version, {"images": (old_images, images), "files": (old_files, files)},
+                                       ROOT / "blocks" if version == 4 else None)
             members = src.infolist()
         expand_done = time.perf_counter_ns()
         if digest(images) != meta["object"] or files_digest(files) != meta["files_object"]:
@@ -347,14 +477,17 @@ def reconstruct_archive(archive, work, *, timings=None):
     if timings is not None:
         finished = time.perf_counter_ns()
         payload = [member for member in members if member.filename not in ("header", "manifest")]
+        payload_count = len(declared) if version == 4 else len(payload)
+        payload_bytes = (sum((ROOT / "blocks" / member[7:]).stat().st_size for member in declared)
+                         if version == 4 else sum(member.file_size for member in payload))
         timings.update(parent_verify_ms=(parent_done-start)/1e6,
                        reconstruct_ms=(expand_done-parent_done)/1e6,
                        child_verify_ms=(finished-expand_done)/1e6,
                        total_ms=(finished-start)/1e6, parent_file_copies=copy_counts,
                        revision={"parent_images": base["object"], "parent_files": base["files_object"],
                                  "object": meta["object"], "files_object": meta["files_object"]},
-                       archive_layout={"version": version, "payload_members": len(payload),
-                                       "changed_bytes": sum(member.file_size for member in payload)})
+                       archive_layout={"version": version, "payload_members": payload_count,
+                                       "changed_bytes": payload_bytes})
     return meta, images, files
 
 
@@ -367,13 +500,14 @@ def repack_delta(args):
         archive = Path(staging) / "packed.zip"
         with tempfile.TemporaryDirectory(dir=staging) as original_tree:
             meta, images, files = reconstruct_archive(source, Path(original_tree))
-            write_checkpoint_archive(archive, meta["branched_from"], images, files, meta)
+            options = {"shared_blocks": True} if getattr(args, "shared_blocks", False) else {}
+            write_checkpoint_archive(archive, meta["branched_from"], images, files, meta, **options)
         # Use the restore reader to check the staged archive before publication.
         with tempfile.TemporaryDirectory(dir=staging) as packed_tree:
             checked, _, _ = reconstruct_archive(archive, Path(packed_tree))
             if checked != meta:
                 raise ValueError("repacked delta has different revision metadata")
-        os.link(archive, target)
+        publish_delta(archive, target)
     print(f"repacked {args.delta} as {args.name} (verified {meta['object']})")
 
 
@@ -439,7 +573,7 @@ def expand_checkpoint(args):
             if digest(target) != meta["object"]:
                 raise ValueError("stored image object failed verification")
         else:
-            images.rename(target)
+            publish_object(images, target)
         publish_ref(args.name, meta)
     print(f"expanded {args.delta} as {args.name}")
 
@@ -500,6 +634,8 @@ def read_ref(name):
 def restore(args):
     if sys.platform != "linux":
         raise RuntimeError("restore requires Linux")
+    if read_ref(args.name).get("backend") == "docker":
+        raise ValueError("use container-restore for Docker checkpoints")
     obj = ROOT / "objects" / read_ref(args.name)["object"]
     if not obj.is_dir():
         raise FileNotFoundError(obj)
@@ -526,6 +662,10 @@ def restore_images(name, work, images, sandbox, binding):
         # criu-ns supplies a pseudo-init and remounts /proc, so the restored
         # tree survives after the wrapper exits and can be dumped again.
         restore_command = [criu_ns] + restore_command[1:]
+        if not os.isatty(0):
+            # Detached workers have no controlling terminal. criu-ns tries
+            # to claim stdin as one whenever --shell-job is present.
+            restore_command.remove("--shell-job")
     if binding:
         source, target = binding
         # Only the mount namespace changes here. criu-ns still reports the
@@ -539,11 +679,14 @@ def restore_images(name, work, images, sandbox, binding):
     command(*restore_command)
     pid_file = work / "pid"
     pid = int(pid_file.read_text().strip()) if pid_file.is_file() else None
+    if sandbox and (pid is None or pid <= 1):
+        raise RuntimeError(f"sandboxed restore did not report a workload PID; diagnostics={work}")
     print(f"restored {name}; diagnostics={work}")
     return pid
 
 
 def run_metadata(name):
+    snapshot_path(name)
     path = ROOT / "runs" / f"{name}.json"
     if not path.is_file():
         raise FileNotFoundError(f"run metadata not found: {name}")
@@ -563,6 +706,140 @@ def process_alive(pid):
         return True
     except OSError:
         return False
+
+
+def fork_execution(args):
+    snapshot_path(args.name)
+    if (ROOT / "runs" / f"{args.name}.json").exists() or (ROOT / "logs" / f"{args.name}.log").exists():
+        raise FileExistsError(f"run name already used: {args.name}")
+    ref = read_ref(args.source)
+    if ref.get("backend") == "docker":
+        raise ValueError("use container-restore for Docker checkpoints")
+    if not ref.get("files_object") or not ref.get("files_source"):
+        raise ValueError("independent branches require a snapshot with captured files")
+    if digest(ROOT / "objects" / ref["object"]) != ref["object"]:
+        raise ValueError("source checkpoint is corrupt")
+    files_object(ref)
+    publish_ref(args.name, {**ref, "execution_branch": args.name, "branched_from": args.source,
+                            "created_at": time.time()})
+
+
+def write_runtime(path, record, *, exclusive=False):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+        staged = Path(stream.name)
+        try:
+            json.dump(record, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        except BaseException:
+            stream.close()
+            staged.unlink()
+            raise
+    try:
+        if exclusive:
+            os.link(staged, path)
+        else:
+            os.replace(staged, path)
+        sync_directory(path.parent)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def branch_alive(record):
+    try:
+        return branch_runtime.identity(record["workload_pid"]) == record["identity"]
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+def start_execution(args):
+    import select
+    ref = read_ref(args.name)
+    if ref.get("execution_branch") != args.name:
+        raise ValueError("start requires an execution branch created with fork")
+    if sys.platform != "linux" or not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        raise RuntimeError("start requires Linux with pidfd support")
+    for binary in ("criu", "unshare", "mount"):
+        if not shutil.which(binary):
+            raise RuntimeError(f"missing branch prerequisite: {binary}")
+    target = Path(ref["files_source"])
+    if (not target.is_absolute() or target.resolve(strict=True) != target or not target.is_dir()
+            or target == ROOT or target in ROOT.parents or ROOT in target.parents):
+        raise ValueError("invalid application data mount point")
+    runs = ROOT / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    path = runs / f"{args.name}.json"
+    if path.exists() or (ROOT / "logs" / f"{args.name}.log").exists():
+        raise FileExistsError(f"run name already used: {args.name}")
+    work = work_directory("branch-")
+    record = {"name": args.name, "snapshot": args.name, "restored_from": ref["branched_from"],
+              "state": "starting", "isolation_mode": "independent", "isolated": True,
+              "workspace": args.name, "workspace_path": str(work / "data"),
+              "workspace_target": str(target), "created_at": time.time()}
+    # An immutable branch name gets one execution attempt. Concurrent starts lose here.
+    record["launcher"] = os.getpid()
+    record["launcher_identity"] = branch_runtime.identity(os.getpid())
+    try:
+        write_runtime(path, record, exclusive=True)
+    except FileExistsError:
+        work.rmdir()
+        raise
+    process = None
+    try:
+        copier = PrivateCopier()
+        shutil.copytree(files_object(ref), work / "data", copy_function=copier.copy_file)
+        images = ROOT / "objects" / ref["object"]
+        if digest(images) != ref["object"]:
+            raise ValueError("checkpoint integrity verification failed")
+        shutil.copytree(images, work / "images", copy_function=copier.copy_file)
+        if (files_digest(work / "data", ref["files_object"]) != ref["files_object"]
+                or digest(work / "images") != ref["object"]):
+            raise ValueError("branch copy failed verification")
+        procfd = os.open("/proc", os.O_DIRECTORY)
+        try:
+            with (work / "supervisor.log").open("wb") as log:
+                process = subprocess.Popen(
+                    ["unshare", "--mount", "--propagation", "private", "--pid", "--fork",
+                     "--kill-child", "--mount-proc", "--net", "--ipc", "--", sys.executable,
+                     str(Path(branch_runtime.__file__).resolve()), str(work), str(target), str(procfd)],
+                    pass_fds=(procfd,), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+                    start_new_session=True)
+        finally:
+            os.close(procfd)
+        if not select.select([process.stdout], [], [], 60)[0]:
+            raise RuntimeError("branch restore timed out")
+        reply = process.stdout.readline()
+        if not reply:
+            raise RuntimeError(f"branch restore failed; diagnostics={work}")
+        init, inner = json.loads(reply)
+        children = Path(f"/proc/{init}/task/{init}/children").read_text().split()
+        matches = [int(child) for child in children if any(
+            line.startswith("NSpid:") and int(line.split()[-1]) == inner
+            for line in Path(f"/proc/{child}/status").read_text().splitlines())]
+        if len(matches) != 1:
+            raise RuntimeError("cannot identify restored host PID")
+        pid = matches[0]
+        identity = branch_runtime.identity(pid)
+        caller = branch_runtime.identity(os.getpid())
+        if any(identity[key] == caller[key] for key in ("pid_ns", "mount_ns")):
+            raise RuntimeError("restored workload shares host namespaces")
+        record.update(workload_pid=pid, identity=identity, state="running")
+        write_runtime(path, record)
+        process.stdin.write(b"resume\n")
+        process.stdin.flush()
+        if not select.select([process.stdout], [], [], 5)[0] or process.stdout.readline() != b"resumed\n":
+            raise RuntimeError("supervisor did not confirm branch resume")
+    except BaseException as exc:
+        if process is not None and process.poll() is None:
+            process.kill()  # unshare --kill-child tears down the private namespace.
+            process.wait()
+        write_runtime(path, {**record, "state": "failed", "error": str(exc)})
+        raise
+    finally:
+        if process is not None:
+            process.stdin.close()
+            process.stdout.close()
+    print(f"started {args.name} pid={pid}")
 
 
 def branch_run(args):
@@ -616,20 +893,50 @@ def status(args):
         try:
             data = json.loads(path.read_text())
             pid = data.get("workload_pid", data.get("pid"))
+            state = data.get("state")
+            if state == "starting" and not branch_alive({"workload_pid": data["launcher"], "identity": data["launcher_identity"]}):
+                state = "failed"
+            if state == "running":
+                state = "running" if branch_alive(data) else "stopped"
             entries.append({"name": path.stem, "pid": pid,
-                            "state": "running" if process_alive(pid) else "stopped",
+                            "state": state or ("running" if process_alive(pid) else "stopped"),
                             "snapshot": data.get("snapshot"),
                             "workspace": data.get("workspace"),
                             "isolated": data.get("isolated"),
                             "isolation_mode": data.get("isolation_mode", "unknown")})
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, KeyError, TypeError) as exc:
             entries.append({"name": path.stem, "state": "invalid", "error": str(exc)})
-    print(json.dumps(entries, indent=2))
+    known = {row["name"] for row in entries}
+    for ref in sorted((ROOT / "refs").glob("*")):
+        if ref.name in known or not ref.is_file():
+            continue
+        try:
+            metadata = read_ref(ref.name)
+        except (ValueError, OSError):
+            continue
+        if metadata.get("execution_branch") == ref.name:
+            entries.append({"name": ref.name, "state": "ready", "snapshot": ref.name,
+                            "restored_from": metadata["branched_from"], "pid": None})
+    print(json.dumps(sorted(entries, key=lambda entry: entry["name"]), indent=2))
 
 
 def stop_run(args):
     _, data = run_metadata(args.name)
     pid = data.get("workload_pid", data.get("pid"))
+    if data.get("isolation_mode") == "independent":
+        if data.get("state") == "running" and branch_alive(data):
+            try:
+                fd = os.pidfd_open(pid)
+            except ProcessLookupError:
+                return
+            try:
+                if branch_alive(data):
+                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            finally:
+                os.close(fd)
+        return
     if not process_alive(pid):
         print(f"{args.name} already stopped")
         return
@@ -742,6 +1049,8 @@ def run(args):
     if sys.platform != "linux":
         raise RuntimeError("run requires Linux")
     snapshot_path(args.name)
+    if (ROOT / "runs" / f"{args.name}.json").exists() or (snapshot_path(args.name).exists() and read_ref(args.name).get("execution_branch")):
+        raise FileExistsError(f"run name already used: {args.name}")
     if not args.program:
         raise ValueError("specify a command after --")
     program = args.program[1:] if args.program[0] == "--" else args.program
@@ -870,6 +1179,15 @@ def inspect_snapshot(args):
 
 def audit_store():
     errors, references, objects = [], {}, {}
+    from incremental import read_block
+    blocks, block_refs = {}, set()
+    for block in sorted((ROOT / "blocks").glob("*")):
+        try:
+            read_block(ROOT / "blocks", "blocks/" + block.name)
+            blocks[block.name] = "valid"
+        except (OSError, ValueError) as exc:
+            blocks[block.name] = "invalid"
+            errors.append({"block": block.name, "error": str(exc)})
     refs_dir, objects_dir = ROOT / "refs", ROOT / "objects"
     for ref in sorted(refs_dir.iterdir()) if refs_dir.exists() else []:
         try:
@@ -911,10 +1229,13 @@ def audit_store():
     for archive in sorted((ROOT / "deltas").glob("*.zip")):
         try:
             deltas[archive.stem] = {"status": "valid", **check_delta(archive.stem)}
+            import zipfile
+            with zipfile.ZipFile(archive) as delta:
+                block_refs.update(member[7:] for member in json.loads(delta.read("header")).get("blocks", []))
         except (OSError, ValueError) as exc:
             deltas[archive.stem] = {"status": "invalid"}
             errors.append({"delta": archive.stem, "error": str(exc)})
-    return {"ok": not errors, "references": references, "objects": objects, "deltas": deltas,
+    return {"ok": not errors, "blocks": blocks, "unreferenced_blocks": sorted(set(blocks) - block_refs), "references": references, "objects": objects, "deltas": deltas,
             "unreferenced_objects": sorted(set(objects) - set(references.values())),
             "filesystem_objects": files, "unreferenced_filesystem_objects": sorted(set(files) - file_refs), "errors": errors}
 
@@ -923,6 +1244,9 @@ def snapshot_dependents(name):
     """References and incremental archives that make a snapshot non-deletable."""
     snapshot_path(name)
     dependents = []
+    runtime = ROOT / "runs" / f"{name}.json"
+    if runtime.exists() and read_ref(name).get("execution_branch"):
+        dependents.append({"kind": "run", "name": name})
     refs = ROOT / "refs"
     for ref in sorted(refs.iterdir()) if refs.exists() else []:
         if ref.is_file() and not ref.is_symlink() and ref.name != name:
@@ -960,6 +1284,27 @@ def delete_snapshot(args):
     print(json.dumps(plan, indent=2))
 
 
+def storage_stats(args):
+    """Report immutable object reuse separately from compressed delta storage."""
+    audit = audit_store()
+    if not audit["ok"]:
+        raise ValueError("store audit failed; run fsck before measuring storage")
+    def size(folder):
+        return sum(path.stat().st_size for path in folder.rglob("*") if path.is_file())
+    image_sizes = {key: size(ROOT / "objects" / key) for key in audit["objects"]}
+    file_sizes = {key: size(ROOT / "files" / key) for key in audit["filesystem_objects"]}
+    logical = 0
+    for name in audit["references"]:
+        ref = read_ref(name)
+        logical += image_sizes[ref["object"]] + file_sizes.get(ref.get("files_object"), 0)
+    stored = sum(image_sizes.values()) + sum(file_sizes.values())
+    print(json.dumps({"reference_logical_bytes": logical, "unique_object_bytes": stored,
+                      "shared_block_bytes": size(ROOT / "blocks"),
+                      "delta_archive_bytes": sum(path.stat().st_size for path in (ROOT / "deltas").glob("*.zip")),
+                      "memory_objects": len(image_sizes), "filesystem_objects": len(file_sizes),
+                      "references": len(audit["references"])}, indent=2))
+
+
 def garbage_collect(args):
     """Delete only valid immutable objects no live reference can reach."""
     report = audit_store()
@@ -967,7 +1312,7 @@ def garbage_collect(args):
         raise RuntimeError("refusing garbage collection while fsck reports errors")
     objects = report["unreferenced_objects"]
     files = report["unreferenced_filesystem_objects"]
-    plan = {"objects": objects, "filesystem_objects": files, "deleted": False}
+    plan = {"objects": objects, "filesystem_objects": files, "blocks": report["unreferenced_blocks"], "deleted": False}
     if not getattr(args, "apply", False):
         print(json.dumps(plan, indent=2))
         return
@@ -975,6 +1320,8 @@ def garbage_collect(args):
         shutil.rmtree(ROOT / "objects" / key)
     for key in files:
         shutil.rmtree(ROOT / "files" / key)
+    for key in report["unreferenced_blocks"]:
+        (ROOT / "blocks" / key).unlink()
     plan["deleted"] = True
     print(json.dumps(plan, indent=2))
 
@@ -1073,13 +1420,31 @@ def fsck(args):
 def main():
     parser = argparse.ArgumentParser(description="Content addressed Linux process checkpoints")
     sub = parser.add_subparsers(dest="action", required=True)
-    p = sub.add_parser("checkpoint"); p.add_argument("pid", type=int); p.add_argument("name"); p.add_argument("--files", help="directory to capture separately"); p.set_defaults(fn=checkpoint)
+    import migration_cli
+    migration_cli.register(sub, sys.modules[__name__])
+    import container_runtime
+    container_runtime.register(sub, sys.modules[__name__])
+    p = sub.add_parser("checkpoint"); p.add_argument("pid", type=int); p.add_argument("name"); files = p.add_mutually_exclusive_group(); files.add_argument("--files", help="directory to capture separately"); files.add_argument("--branch-files", help="copy application data during the frozen post-dump hook"); p.add_argument("--parent", help="store a verified delta against this snapshot, with --branch-files"); p.add_argument("--pre-dump-rounds", type=int, default=0); p.set_defaults(fn=checkpoint)
+    p = sub.add_parser("migration-capture")
+    p.add_argument("pid", type=int)
+    p.add_argument("name")
+    p.add_argument("--files", dest="branch_files", required=True)
+    p.add_argument("--stop-source", required=True, action="store_true")
+    p.add_argument("--pre-dump-rounds", type=int, default=0)
+    p.set_defaults(fn=lambda args: migration_cli.capture(args, sys.modules[__name__]), migration=True)
+    p = sub.add_parser("checkpoint-tree")
+    p.add_argument("pid", type=int)
+    p.add_argument("name")
+    p.add_argument("--branch-files")
+    p.add_argument("--parent")
+    p.add_argument("--pre-dump-rounds", type=int, default=0)
+    p.set_defaults(fn=checkpoint, tree=True)
     p = sub.add_parser("checkpoint-run"); p.add_argument("run"); p.add_argument("name"); p.add_argument("--files", help="directory to capture separately"); p.set_defaults(fn=checkpoint_run)
     p = sub.add_parser("checkpoint-branch"); p.add_argument("run"); p.add_argument("name"); p.add_argument("--incremental", action="store_true"); p.set_defaults(fn=checkpoint_branch)
     p = sub.add_parser("expand-checkpoint"); p.add_argument("delta"); p.add_argument("name"); p.set_defaults(fn=expand_checkpoint)
     p = sub.add_parser("verify-delta", help="reconstruct and verify one incremental archive"); p.add_argument("delta"); p.set_defaults(fn=verify_delta)
     p = sub.add_parser("repack-delta", help="write a verified packed copy under a new name")
-    p.add_argument("delta"); p.add_argument("name"); p.set_defaults(fn=repack_delta)
+    p.add_argument("delta"); p.add_argument("name"); p.add_argument("--shared-blocks", action="store_true"); p.set_defaults(fn=repack_delta)
     p = sub.add_parser("benchmark-delta", help="time verified reconstruction on the store filesystem")
     p.add_argument("delta"); p.add_argument("--runs", type=int, default=3)
     p.add_argument("--compare", metavar="DELTA", help="alternate with another encoding of the same revision")
@@ -1088,6 +1453,8 @@ def main():
     p.add_argument("delta"); p.add_argument("--trace", action="store_true",
         help="save paired restore timings in the operation directory"); p.set_defaults(fn=restore_delta)
     p = sub.add_parser("restore"); p.add_argument("name"); p.add_argument("--sandbox", action="store_true", help="restore into a new PID and mount namespace"); p.set_defaults(fn=restore)
+    p = sub.add_parser("fork"); p.add_argument("source"); p.add_argument("name"); p.set_defaults(fn=fork_execution)
+    p = sub.add_parser("start"); p.add_argument("name"); p.set_defaults(fn=start_execution)
     p = sub.add_parser("branch"); p.add_argument("source"); p.add_argument("name"); p.set_defaults(fn=branch)
     p = sub.add_parser("branch-run"); p.add_argument("source"); p.add_argument("name"); p.add_argument("--workspace", help="mount a prepared workspace before restore"); p.set_defaults(fn=branch_run)
     p = sub.add_parser("diff"); p.add_argument("left"); p.add_argument("right"); p.set_defaults(fn=diff)
@@ -1099,6 +1466,7 @@ def main():
     p = sub.add_parser("doctor"); p.set_defaults(fn=doctor)
     p = sub.add_parser("inspect"); p.add_argument("name"); p.set_defaults(fn=inspect_snapshot)
     p = sub.add_parser("history", help="show snapshot ancestry, newest first"); p.add_argument("name"); p.set_defaults(fn=history)
+    p = sub.add_parser("storage-stats"); p.set_defaults(fn=storage_stats)
     p = sub.add_parser("fsck"); p.set_defaults(fn=fsck)
     p = sub.add_parser("delete-snapshot", help="remove an unreferenced snapshot name; dry run by default")
     p.add_argument("name"); p.add_argument("--apply", action="store_true"); p.set_defaults(fn=delete_snapshot)
@@ -1111,7 +1479,9 @@ def main():
     p = sub.add_parser("attach-workspace"); p.add_argument("run"); p.add_argument("workspace"); p.set_defaults(fn=attach_workspace)
     args = parser.parse_args()
     try:
-        args.fn(args)
+        from store_lock import locked
+        with locked(ROOT):
+            args.fn(args)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"error: {exc}\n")
 
