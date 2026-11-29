@@ -83,3 +83,99 @@ Portable tests cover concurrent scheduling claims, idempotent requests, placemen
 The native tests used separate local diagnostic stores. Test workloads and agents were stopped, and the disposable VMs were shut down after the run. The Phase 3 standalone acceptance test remains deferred.
 
 The final Phase 7 regression suite ran 108 tests per platform. Windows passed 103 with five platform-dependent skips. WSL2 Linux passed 107 with one skip. No test failures remained. The agent tests also verified that a slow catalog scan leaves heartbeats responsive, changed checkpoint identities are rejected before launch, and lease expiry tears down the namespace even when recording diagnostics fails.
+
+
+## Phase 8 consistent checkpoint sets
+
+Native acceptance passed on two local agents and across two QEMU/KVM Ubuntu 24.04 guests over SSH. The guests used CRIU 4.2 and kernel 6.8.0-147-generic, with separate boot identities and writable disks on one physical machine.
+
+```bash
+sudo python3 tests/linux_coordination_smoke.py --checkpoint-test
+sudo python3 tests/linux_coordination_smoke.py --checkpoint-test   --remote-node root@destination --remote-project /opt/execsnap
+```
+
+The native tests verified a complete group manifest, participant image/filesystem identities, captured state and retention pins, workload progress after release, rejection of an unsupported pipe, and healthy-participant recovery after that abort. They also restarted the coordinator while one participant was frozen and completed the same durable barrier after recovery. The Phase 7 agent-loss and coordinator-outage tests passed within the same runs.
+
+The consistency profile is the isolated single-process workload profile described in PHASE8.md. Communication channels and shared external state are rejected or require the documented external-writer quiescence. Coordinated group restore remains Phase 9.
+
+Regression coverage includes concurrent barrier ownership, idempotent requests, deadlines, partial preparation, stale reports, cancellation, immutable committed decisions, missing participant records, late capture rejection, release acknowledgement races, manifest-only-after-commit CLI behavior, and checkpoint pin backup/restore.
+
+The final Phase 8 suite ran 128 tests per platform. Windows passed 123 with five platform-dependent skips. WSL2 Linux passed 127 with one skip. No test failures remained. Compilation and git diff whitespace checks passed. The test agents and disposable VMs were stopped after validation; no release archive was created.
+
+## Additional Phase 1 workload validation — 2026-11-29
+
+The following native CRIU 4.2 tests passed as root in Ubuntu 24.04 on WSL2,
+kernel 6.18.58.1-microsoft-standard-WSL2:
+
+```bash
+sudo python3 tests/linux_smoke.py
+sudo python3 tests/linux_threads_smoke.py
+sudo python3 tests/linux_process_tree_smoke.py
+sudo python3 tests/linux_open_file_smoke.py
+sudo python3 tests/linux_tcp_smoke.py
+```
+
+Verified preserved memory and counter rewind/progress, all thread counters,
+three generations with ancestry and queued pipe data, open-file read offset and
+contents, and a listener restored on its original loopback port. An established
+TCP connection was rejected by the default checkpoint command without publishing
+a reference; the original connection remained usable. This establishes these
+specific workloads only, not arbitrary databases, devices or network sessions.
+The standalone Phase 3 independent-branch acceptance remains deferred.
+
+## Additional Phase 4 performance measurements — 2026-11-29
+
+The delta scanner compares 64 KiB windows and skips equal regions, then falls
+back to the original block loop after a densely changed window. Archive versions
+and pack/range layout are unchanged. Regression tests compare output against the
+original algorithm for empty, unchanged, sparse, extended, truncated and fully
+rewritten data at both 4 KiB and 64 KiB block sizes.
+
+```bash
+python tests/benchmark_windows.py
+python -m unittest discover -s tests -q
+```
+
+Five paired samples of a 64 MiB in-memory input, reporting median scan times:
+
+| Platform | Input | Original ms | Optimized ms |
+| --- | --- | ---: | ---: |
+| Windows / Python 3.10 | unchanged | 12.04 | 7.41 |
+| Windows / Python 3.10 | sparse (4 KiB changed) | 17.04 | 10.03 |
+| Windows / Python 3.10 | fully rewritten | 74.90 | 77.26 |
+| WSL2 / Python 3.12 | unchanged | 12.45 | 7.91 |
+| WSL2 / Python 3.12 | sparse (4 KiB changed) | 17.97 | 11.29 |
+| WSL2 / Python 3.12 | fully rewritten | 35.62 | 32.32 |
+
+These measure scanner overhead, not end-to-end checkpoint latency or disk
+throughput. Full rewrites showed mixed results; no universal speedup is claimed.
+Windows full-rewrite median was approximately 3% slower in this run.
+
+## Additional Phase 2 storage stress — 2026-11-29
+
+```bash
+python tests/storage_stress.py --workers 8 --rounds 100
+python -m unittest discover -s tests -q
+```
+
+Both Windows and WSL2 passed eight concurrent processes publishing 800 unique
+references and making 800 contested-name attempts. The final audit verified all
+801 references and the shared 1 MiB object, with no leaked staging files. This
+exposed a Windows lock timeout under sustained contention. The implementation
+now retries only expected contention errors, matching the blocking behavior of
+the Linux lock; other lock failures still propagate.
+
+The regression suite additionally passed 100 alternating injected ENOSPC/EIO
+failures during reference fsync. Each attempt left the previously acknowledged
+reference unchanged, published no failed reference, cleaned staging, and allowed
+a successful publication after recovery. These are injected failures, not actual
+disk exhaustion or power loss. The concurrency workload exercises reference
+publication and duplicate conflicts, not the entire backup/GC/checkpoint mix.
+
+The suite contains 131 tests: Windows passed 126 with five skips; Linux passed
+130 with one skip. These bounded checks do not establish production readiness.
+Long-duration soak testing, actual filesystem exhaustion, crash/power-cut runs,
+larger stores and target deployment acceptance remain additional work. The
+existing tests/linux_storage_vm.sh provides a separate power-cut harness; it was
+not rerun in this validation session. Original project files were updated;
+no release archive was created.
