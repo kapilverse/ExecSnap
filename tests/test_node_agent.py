@@ -41,3 +41,18 @@ class NodeAgentTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changed"):
                 migration_cli.restore(SimpleNamespace(name="base", run="task", expected_identity="c" * 64), execsnap)
             fork.assert_not_called()
+
+
+    def test_release_ack_waits_for_an_older_checkpoint_action(self):
+        agent = node_agent.Agent.__new__(node_agent.Agent)
+        agent.directory = Path("unused")
+        command = {"checkpoint": "group", "job": "job", "action": "release"}
+        agent.checkpoint_commands = {("group", "job"): command}
+        worker = Mock()
+        worker.is_alive.return_value = True
+        agent.checkpoint_workers = {("group", "job"): worker}
+        with patch.object(node_agent.distributed_runtime, "report", return_value={"state": "released"}) as report:
+            self.assertEqual(agent.checkpoint_reports(), [])
+            report.assert_not_called()
+            worker.is_alive.return_value = False
+            self.assertEqual(agent.checkpoint_reports(), [{"state": "released"}])
