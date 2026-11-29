@@ -8,9 +8,10 @@ import os
 from pathlib import Path
 import secrets
 import sqlite3
+import ssl
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.request import Request, build_opener, HTTPRedirectHandler, HTTPSHandler
 
 from coordination import Coordinator, Conflict, Unauthorized, name
 from execsnap_service import load_token
@@ -30,8 +31,27 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class CoordinatorServer(ThreadingHTTPServer):
+    def __init__(self, address, handler, *, tls_context=None):
+        self.tls_context = tls_context
+        super().__init__(address, handler)
+
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(10)
+        if self.tls_context is not None:
+            try:
+                # Handshake in the request worker, not the accept loop: an idle
+                # TLS peer must not block every agent's heartbeat.
+                connection = self.tls_context.wrap_socket(connection, server_side=True, do_handshake_on_connect=False)
+            except BaseException:
+                connection.close()
+                raise
+        return connection, address
+
+
 class Client:
-    def __init__(self, url, token, *, timeout=5):
+    def __init__(self, url, token, *, timeout=5, ca_file=None):
         parts = urlsplit(url)
         if (parts.scheme not in ("http", "https") or not parts.hostname or parts.username
                 or parts.password or parts.query or parts.fragment or parts.path not in ("", "/")):
@@ -39,7 +59,7 @@ class Client:
         if parts.scheme == "http" and parts.hostname not in ("localhost", "127.0.0.1", "::1"):
             raise ValueError("use HTTPS or an SSH tunnel for a remote coordinator")
         self.url, self.token, self.timeout = url.rstrip("/"), token, timeout
-        self.opener = build_opener(NoRedirect())
+        self.opener = build_opener(NoRedirect(), HTTPSHandler(context=ssl.create_default_context(cafile=ca_file)))
 
     def request(self, method, path, body=None):
         payload = json.dumps(body, allow_nan=False).encode() if body is not None else None
@@ -114,6 +134,8 @@ def make_handler(coordinator, admin_token):
                 raise Unauthorized("invalid administrator credentials")
             if method == "GET" and self.path == "/v1/nodes":
                 return {"cluster": coordinator.cluster_id(), "nodes": coordinator.list_nodes()}
+            if method == 'GET' and len(parts) == 5 and parts[1:3] == ['v1', 'requests']:
+                return {'resource': coordinator.lookup_request(parts[3], parts[4])}
             if method == "GET" and len(parts) == 4 and parts[1:3] == ["v1", "checkpoints"]:
                 return coordinator.checkpoints.get(parts[3])
             if method == "GET" and self.path == "/v1/checkpoints":
@@ -189,7 +211,11 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8790)
     parser.add_argument("--lease-seconds", type=int, default=20)
+    parser.add_argument('--tls-cert', type=Path)
+    parser.add_argument('--tls-key', type=Path)
     args = parser.parse_args()
+    if bool(args.tls_cert) != bool(args.tls_key):
+        parser.error('--tls-cert and --tls-key must be supplied together')
     os.umask(0o077)
     database = Path(args.database).resolve()
     coordinator = Coordinator(database, lease_seconds=args.lease_seconds)
@@ -197,7 +223,17 @@ def main():
     # A single local coordinator owns this database throughout its lifetime.
     from store_lock import locked
     with locked(database.parent / (database.name + ".owner")):
-        server = ThreadingHTTPServer((args.host, args.port), make_handler(coordinator, token))
+        context = None
+        if args.tls_cert:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(args.tls_cert, args.tls_key)
+        server = CoordinatorServer((args.host, args.port), make_handler(coordinator, token), tls_context=context)
+        import signal
+        import threading
+        def shutdown(signum, frame):
+            threading.Thread(target=server.shutdown, daemon=True).start()
+        signal.signal(signal.SIGTERM, shutdown)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
