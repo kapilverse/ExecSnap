@@ -205,9 +205,13 @@ The TCP test restores an idle loopback listener and connects a fresh client to i
 
 Phase 6 now includes source fencing and recovery, compatibility admission, verified export/import, and repeat-safe destination startup. Native acceptance passed over SSH between two separate QEMU/KVM Linux guests. See [Phase 6 commands and limits](PHASE6.md) and [validation results](VALIDATION.md).
 
+## Multi-node coordination
+
+Phase 7 adds a durable coordinator, per-node credentials, heartbeats, checkpoint-aware scheduling, execution ownership, supervisor lease fencing and restart reconciliation. See [setup, commands and recovery](PHASE7.md).
+
 ## 🗺️ What’s next
 
-The current release targets one production Linux host. The next major phase is multi-server storage, remote restore, and distributed scheduling.
+The current release supports the documented Linux checkpoint, migration and coordinated execution profiles. Distributed consistent checkpoints and distributed rollback are the next roadmap phases.
 
 ## ⚠️ Important boundary
 
