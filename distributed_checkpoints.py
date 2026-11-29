@@ -90,8 +90,11 @@ class CheckpointSets:
     def abort(self, checkpoint):
         name(checkpoint)
         with self.coordinator.transaction() as connection:
-            if not connection.execute("SELECT 1 FROM checkpoint_sets WHERE id=?", (checkpoint,)).fetchone():
+            row = connection.execute("SELECT state FROM checkpoint_sets WHERE id=?", (checkpoint,)).fetchone()
+            if row is None:
                 raise ValueError("checkpoint set not found")
+            if row["state"] == "committed":
+                raise Conflict("a committed checkpoint decision is immutable")
             self._abort(connection, checkpoint, "operator requested abort")
 
     def abort_job(self, connection, job, *, fenced=False):
@@ -110,8 +113,11 @@ class CheckpointSets:
             members = connection.execute(
                 "SELECT m.*,j.state AS job_state,j.stop_requested,j.node AS owner_node,"
                 "j.session AS owner_session,j.fence AS owner_fence "
-                "FROM checkpoint_members m JOIN jobs j ON m.job=j.id WHERE m.checkpoint=?",
+                "FROM checkpoint_members m LEFT JOIN jobs j ON m.job=j.id WHERE m.checkpoint=?",
                 (group["id"],)).fetchall()
+            if len(members) != len(json.loads(group["request"])["jobs"]):
+                self._abort(connection, group["id"], "checkpoint participant record is missing")
+                continue
             if c.clock() >= group["deadline"]:
                 self._abort(connection, group["id"], "checkpoint barrier deadline expired")
                 continue
