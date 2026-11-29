@@ -71,6 +71,18 @@ python3 execsnap.py branch-run base branch-a --workspace branch-a
 
 ExecSnap uses filesystem reflinks when the storage supports them. Otherwise, it creates a safe private copy. Either way, the source checkpoint remains untouched.
 
+## Independent execution branches
+
+Use `fork` to record ancestry and `start` to launch one execution from that reference. A start creates a fresh copy of the captured data, mounts it at the original path in a private mount namespace, and asks CRIU to restore the task stopped. The supervisor verifies the task and its resources before resuming it.
+
+See [Phase 3 commands, workload requirements and verification](PHASE3.md).
+
+**Validation for this revision.** The Linux namespace integration ran on Ubuntu 24.04 under WSL2 with a fixture backend. It exercised private mounts, concurrent branches, independent stop, a rejected external descriptor, and child checkpoint lineage. Native CRIU execution of this workflow remains unverified. The earlier EC2 results above describe the pre-existing workflows.
+
+## Phases 4 and 5
+
+The CLI now supports direct incremental captures, version 3 delta payload deduplication, frozen process-tree manifests, and managed Docker checkpoint/restore. See [commands, supported scope, recovery and acceptance tests](PHASE4_5.md). Native incremental, process-tree, thread and Docker acceptance results are recorded in [VALIDATION.md](VALIDATION.md).
+
 ## 📦 Incremental checkpoints
 
 ```bash
@@ -135,7 +147,7 @@ sudo install -d -m 0750 /var/lib/execsnap /var/log/execsnap
 sudo install -d -m 0700 /etc/execsnap
 sudo sh -c 'umask 077; openssl rand -hex 32 > /etc/execsnap/api.token'
 
-sudo cp /opt/execsnap/deploy/execsnap.service /etc/systemd/system/
+sudo cp /opt/execsnap/deploy/execsnap.service /opt/execsnap/deploy/execsnap-worker.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now execsnap
 
@@ -168,8 +180,30 @@ python3 -m unittest discover -s tests
 
 # Real CRIU tests on a privileged Linux host.
 sudo python3 tests/linux_smoke.py
+sudo python3 tests/linux_threads_smoke.py
+sudo python3 tests/linux_open_file_smoke.py
+sudo python3 tests/linux_process_tree_smoke.py
+sudo python3 tests/linux_tcp_smoke.py
+sudo python3 tests/linux_branch_smoke.py
 sudo python3 tests/linux_workspace_smoke.py --ready-runs 3
 ```
+
+To test power loss and disk exhaustion, run
+`bash tests/linux_storage_vm.sh /path/to/kernel /path/to/seed-store` on x86-64 Linux.
+The seed store must contain a verified checkpoint named `base` with captured files.
+The harness uses QEMU, static BusyBox with cpio, mkfs.ext4, and a kernel with built-in
+virtio block, virtio 9p, and ext4 support. It mounts the seed read-only, interrupts
+a workspace commit on a new 128 MiB guest disk, and tests recovery from a full disk.
+Two further power cuts interrupt delta repacking immediately before and after the
+archive receives its final name. After reboot the test reconstructs each recovered
+or retried archive and compares its memory image and filesystem hashes with the
+committed revision. The printed temporary directory retains the disk and console logs.
+
+The TCP test restores an idle loopback listener and connects a fresh client to its original port. It also checks that a rejected checkpoint of an established connection leaves the original session usable. The CRIU dump error during that check is expected.
+
+## Cross-machine migration
+
+Phase 6 now includes source fencing and recovery, compatibility admission, verified export/import, and repeat-safe destination startup. Native acceptance passed over SSH between two separate QEMU/KVM Linux guests. See [Phase 6 commands and limits](PHASE6.md) and [validation results](VALIDATION.md).
 
 ## 🗺️ What’s next
 
