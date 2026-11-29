@@ -109,11 +109,16 @@ def restore(args, engine):
         lease = getattr(args, "lease_file", None)
         if lease is not None and record.get("lease_file") != str(Path(lease).resolve(strict=True)):
             raise RuntimeError("destination belongs to a different ownership lease")
-        if record.get("state") == "running" and engine.branch_alive(record):
+        for field in ('release_file', 'release_token'):
+            if record.get(field) != getattr(args, field, None):
+                raise RuntimeError('destination belongs to a different group release')
+        if record.get("state") in ("prepared", "running") and engine.branch_alive(record):
             print(f"migration destination already running: {args.run}")
             return
         raise RuntimeError("destination attempt already recorded; inspect status and use a fresh run name")
-    engine.start_execution(SimpleNamespace(name=args.run, lease_file=getattr(args, "lease_file", None)))
+    engine.start_execution(SimpleNamespace(name=args.run, lease_file=getattr(args, "lease_file", None),
+                                           release_file=getattr(args, 'release_file', None),
+                                           release_token=getattr(args, 'release_token', None)))
 
 
 def register(sub, engine):
@@ -140,6 +145,8 @@ def register(sub, engine):
                 parser.add_argument("run")
                 parser.add_argument("--lease-file", help="local coordinator-agent ownership lease")
                 parser.add_argument("--expected-identity", help="coordinator-assigned checkpoint identity")
+                parser.add_argument('--release-file', help='internal paused group restore gate')
+                parser.add_argument('--release-token', help='internal group execution generation')
             elif name == "migration-resume":
                 parser.add_argument("--destination-stopped", required=True, action="store_true")
         parser.set_defaults(fn=fn)
