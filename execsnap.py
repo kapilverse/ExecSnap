@@ -932,8 +932,8 @@ def status(args):
             state = data.get("state")
             if state == "starting" and not branch_alive({"workload_pid": data["launcher"], "identity": data["launcher_identity"]}):
                 state = "failed"
-            if state == "running":
-                state = "running" if branch_alive(data) else "stopped"
+            if state in ("prepared", "running"):
+                state = state if branch_alive(data) else "stopped"
             entries.append({"name": path.stem, "pid": pid,
                             "state": state or ("running" if process_alive(pid) else "stopped"),
                             "snapshot": data.get("snapshot"),
@@ -1484,6 +1484,8 @@ def main():
     p.set_defaults(fn=lambda args: distributed_runtime.capture(sys.modules[__name__], args.journal))
     import cluster_cli
     cluster_cli.register(sub, sys.modules[__name__])
+    import kubernetes_manifests
+    kubernetes_manifests.register(sub)
     import migration_cli
     migration_cli.register(sub, sys.modules[__name__])
     import container_runtime
