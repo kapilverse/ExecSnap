@@ -171,11 +171,12 @@ def main():
     parser.add_argument("--lease-seconds", type=int, default=20)
     args = parser.parse_args()
     os.umask(0o077)
-    coordinator = Coordinator(args.database, lease_seconds=args.lease_seconds)
+    database = Path(args.database).resolve()
+    coordinator = Coordinator(database, lease_seconds=args.lease_seconds)
     token = load_token(args.token_file)
     # A single local coordinator owns this database throughout its lifetime.
     from store_lock import locked
-    with locked(Path(args.database).resolve().parent / (Path(args.database).name + ".owner")):
+    with locked(database.parent / (database.name + ".owner")):
         server = ThreadingHTTPServer((args.host, args.port), make_handler(coordinator, token))
         try:
             server.serve_forever()
