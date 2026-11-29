@@ -13,7 +13,7 @@ import time
 import execsnap
 from execsnap_service import ServiceLock
 
-BACKUP_ROOTS = ("refs", "objects", "files", "deltas", "blocks")
+BACKUP_ROOTS = ("refs", "objects", "files", "deltas", "blocks", "checkpoint_pins")
 
 
 def backup_members(store):
