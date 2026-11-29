@@ -118,6 +118,10 @@ def make_handler(coordinator, admin_token):
                 return coordinator.checkpoints.get(parts[3])
             if method == "GET" and self.path == "/v1/checkpoints":
                 return {"checkpoints": coordinator.checkpoints.list()}
+            if method == 'GET' and self.path == '/v1/recoveries':
+                return {'recoveries': coordinator.recoveries.list()}
+            if method == 'GET' and len(parts) == 4 and parts[1:3] == ['v1', 'recoveries']:
+                return coordinator.recoveries.get(parts[3])
             if method == "GET" and self.path == "/v1/jobs":
                 return {"cluster": coordinator.cluster_id(), "jobs": coordinator.list_jobs()}
             if method == "GET" and len(parts) == 5 and parts[1:3] == ["v1", "jobs"] and parts[4] == "history":
@@ -125,6 +129,12 @@ def make_handler(coordinator, admin_token):
             if method != "POST":
                 raise ValueError("unknown endpoint")
             request = self.body()
+            if self.path == '/v1/recoveries':
+                return coordinator.recoveries.create(request['checkpoint'], request['name'], request['mode'],
+                                                     request['key'], request.get('timeout', 120))
+            if len(parts) == 5 and parts[1:3] == ['v1', 'recoveries'] and parts[4] == 'abort':
+                coordinator.recoveries.abort(parts[3])
+                return {'cancellation_requested': parts[3]}
             if self.path == "/v1/nodes":
                 coordinator.add_node(request["node"], request["token"], request["capacity"], request.get("labels", {}))
                 return {"enrolled": request["node"]}
