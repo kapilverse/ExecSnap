@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import tarfile
 import tempfile
@@ -10,6 +11,25 @@ import restore_backup
 
 
 class BackupTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX permission bits required")
+    def test_backup_restores_private_and_executable_modes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "store"
+            folder = root / "files" / "example"
+            folder.mkdir(parents=True)
+            program = folder / "worker"
+            program.write_bytes(b"worker")
+            folder.chmod(0o700)
+            program.chmod(0o750)
+            archive = Path(temporary) / "backup.tar.gz"
+            recovered = Path(temporary) / "recovered"
+            with patch.object(backup_store.execsnap, "audit_store", return_value={"ok": True}):
+                backup_store.create_backup(root, archive)
+            restore_backup.restore_backup(archive, recovered)
+            restored_folder = recovered / "files" / "example"
+            self.assertEqual(restored_folder.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((restored_folder / "worker").stat().st_mode & 0o777, 0o750)
+
     def test_backup_writes_manifest_after_successful_audit(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "store"
