@@ -139,6 +139,24 @@ def capture_profile(pid):
             "files": dependencies}
 
 
+def capture_group_profile(record):
+    """Profile an already-frozen isolated participant using its host PID.
+
+    Mapped dependencies must still match host paths/inodes. Private mapped data
+    that cannot pass that check is rejected rather than assigned a host profile.
+    """
+    from distributed_runtime import validate_frozen
+    validate_frozen(record)
+    proc = Path('/proc') / str(record['workload_pid'])
+    if not (proc / 'root').samefile('/'):
+        raise ValueError('group recovery requires the host filesystem root')
+    host = _host()
+    cwd = _absolute(os.readlink(proc / 'cwd'))
+    executable, dependencies = _dependencies(proc)
+    validate_frozen(record)
+    return dict(version=VERSION, host=host, cwd=cwd, executable=executable, files=dependencies)
+
+
 def validate_profile(profile):
     """Raise if the destination fails the profile. CRIU still validates its restore."""
     if not isinstance(profile, dict) or type(profile.get("version")) is not int or profile["version"] != VERSION:
