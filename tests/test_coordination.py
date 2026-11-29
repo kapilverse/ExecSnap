@@ -131,6 +131,20 @@ class CoordinationTests(unittest.TestCase):
 
 
 class CoordinatorHTTPTests(unittest.TestCase):
+    def test_readiness_reports_database_failure_separately_from_liveness(self):
+        from unittest.mock import patch
+        import sqlite3
+        from urllib.error import HTTPError
+        from urllib.request import urlopen
+        with urlopen(self.url + '/readyz', timeout=2) as response:
+            self.assertEqual(json.load(response)['status'], 'ready')
+        with patch.object(self.coordinator, 'connect', side_effect=sqlite3.DatabaseError('unavailable')):
+            with self.assertRaises(HTTPError) as failure:
+                urlopen(self.url + '/readyz', timeout=2)
+            self.assertEqual(failure.exception.code, 503)
+            with urlopen(self.url + '/healthz', timeout=2) as response:
+                self.assertEqual(json.load(response)['status'], 'ok')
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
