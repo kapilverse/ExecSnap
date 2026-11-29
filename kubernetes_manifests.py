@@ -87,7 +87,7 @@ def render(namespace, image, *, storage='10Gi', storage_class=None):
                                '--tls-cert', '/tls/tls.crt', '--tls-key', '/tls/tls.key'],
                    'ports': [{'name': 'https', 'containerPort': 8790}],
                    'volumeMounts': [*mounts, {'name': 'tls', 'mountPath': '/tls', 'readOnly': True}, {'name': 'state', 'mountPath': '/state'}],
-                   'readinessProbe': {'httpGet': {'path': '/healthz', 'port': 'https', 'scheme': 'HTTPS'}, 'periodSeconds': 3},
+                   'readinessProbe': {'httpGet': {'path': '/readyz', 'port': 'https', 'scheme': 'HTTPS'}, 'periodSeconds': 3},
                    'resources': {'requests': {'cpu': '100m', 'memory': '128Mi'}, 'limits': {'memory': '512Mi'}}}
     claim = {'accessModes': ['ReadWriteOnce'], 'resources': {'requests': {'storage': storage}}}
     if storage_class is not None:
