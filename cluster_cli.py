@@ -44,6 +44,17 @@ def register(sub, engine):
             result = client.request("POST", "/v1/checkpoints",
                                     {"name": args.name, "jobs": args.jobs, "key": args.key or args.name,
                                      "timeout": args.timeout})
+        elif action in ('cluster-branch', 'cluster-rollback'):
+            result = client.request('POST', '/v1/recoveries',
+                                    {'checkpoint': args.checkpoint, 'name': args.name,
+                                     'mode': 'branch' if action == 'cluster-branch' else 'rollback',
+                                     'key': args.key or args.name, 'timeout': args.timeout})
+        elif action == 'cluster-recoveries':
+            result = client.request('GET', '/v1/recoveries')
+        elif action == 'cluster-recovery-status':
+            result = client.request('GET', f'/v1/recoveries/{name(args.recovery)}')
+        elif action == 'cluster-recovery-cancel':
+            result = client.request('POST', f'/v1/recoveries/{name(args.recovery)}/abort', {})
         elif action == "cluster-checkpoints":
             result = client.request("GET", "/v1/checkpoints")
         elif action in ("cluster-checkpoint-status", "cluster-checkpoint-manifest"):
@@ -73,10 +84,19 @@ def register(sub, engine):
     for action in ("cluster-node-add", "cluster-submit", "cluster-nodes", "cluster-jobs",
                    "cluster-history", "cluster-cancel", "cluster-fence", "cluster-drain", "cluster-enable",
                    "cluster-checkpoint", "cluster-checkpoints", "cluster-checkpoint-status",
-                   "cluster-checkpoint-manifest", "cluster-checkpoint-abort"):
+                   "cluster-checkpoint-manifest", "cluster-checkpoint-abort",
+                   'cluster-branch', 'cluster-rollback', 'cluster-recoveries',
+                   'cluster-recovery-status', 'cluster-recovery-cancel'):
         parser = sub.add_parser(action)
         parser.add_argument("--url", required=True)
         parser.add_argument("--token-file", type=Path, required=True)
+        if action in ('cluster-branch', 'cluster-rollback'):
+            parser.add_argument('checkpoint')
+            parser.add_argument('name')
+            parser.add_argument('--key')
+            parser.add_argument('--timeout', type=int, default=120)
+        elif action in ('cluster-recovery-status', 'cluster-recovery-cancel'):
+            parser.add_argument('recovery')
         if action == "cluster-checkpoint":
             parser.add_argument("name")
             parser.add_argument("jobs", nargs="+")
