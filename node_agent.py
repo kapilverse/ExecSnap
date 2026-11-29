@@ -166,6 +166,9 @@ class Agent:
         directory = self.directory / "checkpoints" if getattr(self, "checkpoint_commands", {}) else None
         reports = []
         for command in getattr(self, "checkpoint_commands", {}).values():
+            worker = getattr(self, "checkpoint_workers", {}).get((command["checkpoint"], command["job"]))
+            if command["action"] == "release" and worker is not None and worker.is_alive():
+                continue
             value = distributed_runtime.report(execsnap, command, directory)
             if value is not None:
                 reports.append(value)
