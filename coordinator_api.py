@@ -183,6 +183,19 @@ def make_handler(coordinator, admin_token):
         def handle_request(self, method):
             if method == "GET" and self.path == "/healthz":
                 return self.send(HTTPStatus.OK, {"status": "ok"})
+            if method == "GET" and self.path == "/readyz":
+                try:
+                    # Check the durable coordinator identity on a fresh connection.
+                    # Keep liveness separate so a temporary storage failure does
+                    # not restart the process while ownership is being resolved.
+                    with coordinator.connect() as connection:
+                        row = connection.execute("SELECT value FROM cluster_config WHERE key='id'").fetchone()
+                    if not row or not row[0]:
+                        raise sqlite3.DatabaseError('coordinator identity unavailable')
+                except sqlite3.Error:
+                    logging.exception('coordinator_readiness_failed')
+                    return self.send(HTTPStatus.SERVICE_UNAVAILABLE, {'status': 'unavailable'})
+                return self.send(HTTPStatus.OK, {'status': 'ready'})
             try:
                 self.send(HTTPStatus.OK, self.route(method))
             except Unauthorized as exc:
@@ -218,11 +231,13 @@ def main():
         parser.error('--tls-cert and --tls-key must be supplied together')
     os.umask(0o077)
     database = Path(args.database).resolve()
-    coordinator = Coordinator(database, lease_seconds=args.lease_seconds)
     token = load_token(args.token_file)
     # A single local coordinator owns this database throughout its lifetime.
     from store_lock import locked
     with locked(database.parent / (database.name + ".owner")):
+        # Schema initialization and migrations are writes too: a standby must
+        # not touch the database before it owns the coordinator lock.
+        coordinator = Coordinator(database, lease_seconds=args.lease_seconds)
         context = None
         if args.tls_cert:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
