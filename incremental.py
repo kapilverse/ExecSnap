@@ -1,4 +1,5 @@
 """Parent-relative storage for CRIU images and captured application files."""
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -7,7 +8,7 @@ import zipfile
 
 from private_copy import PrivateCopier
 
-ARCHIVE_VERSION = 2
+ARCHIVE_VERSION = 3
 PACK_BYTES = 1024 * 1024
 
 
@@ -33,9 +34,10 @@ def changed_packs(current, old, block_size):
         yield ranges, payload
 
 
-def write_delta(archive, trees, header):
+def write_delta(archive, trees, header, block_store=None):
     entries = []
     reused = changed = 0
+    stored = set()
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as out:
         for kind, (parent, child) in trees.items():
             for path in sorted(child.rglob("*")):
@@ -55,19 +57,27 @@ def write_delta(archive, trees, header):
                 file_changed = 0
                 with path.open("rb") as current, (base if base.is_file() else Path(os.devnull)).open("rb") as old:
                     for ranges, payload in changed_packs(current, old, block):
-                        member = f"{len(entries)}-{ranges[0][0]}"
-                        out.writestr(member, payload)
+                        member = "blocks/" + hashlib.sha256(payload).hexdigest()
+                        if member not in stored:
+                            if block_store is None:
+                                out.writestr(member, payload)
+                            else:
+                                store_block(block_store, member[7:], payload)
+                            stored.add(member)
                         patches.append([member, ranges])
                         file_changed += len(payload)
                 changed += file_changed
                 reused += size - file_changed
         out.writestr("manifest", json.dumps(entries))
-        out.writestr("header", json.dumps({**header, "version": ARCHIVE_VERSION}))
+        out.writestr("header", json.dumps({**header, "version": 4 if block_store else ARCHIVE_VERSION,
+                                            **({"blocks": sorted(stored)} if block_store else {})}))
     return reused, changed
 
 
-def apply_patches(src, destination, size, patches, version):
+def apply_patches(src, destination, size, patches, version, block_store=None):
     previous_end = 0
+    if version not in (1, 2, 3, 4):
+        raise ValueError("unsupported delta version")
     for patch in patches:
         if version == 1:
             # Original archives put a single block in each member.
@@ -76,10 +86,13 @@ def apply_patches(src, destination, size, patches, version):
             ranges = [(offset, info.file_size)]
         else:
             member, ranges = patch
-            info = src.getinfo(member)
-        if not ranges or not 0 < info.file_size <= PACK_BYTES:
+            info = None if version == 4 else src.getinfo(member)
+        payload = read_block(block_store, member) if version == 4 else src.read(info)
+        if not ranges or not 0 < len(payload) <= PACK_BYTES:
             raise ValueError("invalid delta payload size")
-        data = memoryview(src.read(info))
+        if version in (3, 4) and member != "blocks/" + hashlib.sha256(payload).hexdigest():
+            raise ValueError("delta block hash mismatch")
+        data = memoryview(payload)
         cursor = 0
         for offset, length in ranges:
             if (type(offset) is not int or type(length) is not int or length <= 0
@@ -93,14 +106,21 @@ def apply_patches(src, destination, size, patches, version):
             raise ValueError("delta patch lengths do not match the payload")
 
 
-def expand_delta(src, version, trees):
+def expand_delta(src, version, trees, block_store=None):
     copier = PrivateCopier()
     directories = []
+    seen = set()
+    names = src.namelist()
+    if len(names) != len(set(names)):
+        raise ValueError("duplicate archive members")
     for kind, name, mode, file_spec in json.loads(src.read("manifest")):
         rel = PurePosixPath(name)
         if (kind not in trees or rel.is_absolute() or not rel.parts or ".." in rel.parts
                 or "\\" in name or ":" in name or rel.as_posix() != name):
             raise ValueError("invalid path in incremental manifest")
+        if (kind, name) in seen or type(mode) is not int or not 0 <= mode <= 0o7777:
+            raise ValueError("duplicate entry or invalid mode in incremental manifest")
+        seen.add((kind, name))
         parent, child = trees[kind]
         dest = child / rel
         if file_spec is None:
@@ -116,8 +136,51 @@ def expand_delta(src, version, trees):
                 with base.open("rb") as old:
                     copier.copy_data(old, handle)
             handle.truncate(size)
-            apply_patches(src, handle, size, patches, version)
+            apply_patches(src, handle, size, patches, version, block_store)
         dest.chmod(mode)
     for path, mode in reversed(directories):
         path.chmod(mode)
     return copier.counts()
+
+
+def read_block(store, member):
+    if not isinstance(member, str) or not member.startswith("blocks/"):
+        raise ValueError("invalid shared block name")
+    key = member[7:]
+    if len(key) != 64 or any(c not in "0123456789abcdef" for c in key) or store is None:
+        raise ValueError("invalid shared block identifier")
+    path = Path(store) / key
+    if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= PACK_BYTES:
+        raise ValueError("missing or invalid shared delta block")
+    payload = path.read_bytes()
+    if hashlib.sha256(payload).hexdigest() != key:
+        raise ValueError("shared delta block hash mismatch")
+    return payload
+
+
+def store_block(store, key, payload):
+    import tempfile
+    store = Path(store)
+    store.mkdir(parents=True, exist_ok=True)
+    target = store / key
+    if target.exists() or target.is_symlink():
+        read_block(store, "blocks/" + key)
+        return
+    fd, temporary = tempfile.mkstemp(dir=store, prefix=".block-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, target)
+        except FileExistsError:
+            read_block(store, "blocks/" + key)
+        if os.name == "posix":
+            directory = os.open(store, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
