@@ -1,0 +1,8 @@
+.git
+.execsnap
+__pycache__
+**/__pycache__
+*.egg-info
+build
+dist
+*.log
