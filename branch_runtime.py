@@ -100,7 +100,22 @@ def enable_loopback():
         fcntl.ioctl(control.fileno(), 0x8914, request)  # SIOCSIFFLAGS
 
 
-def supervise(work, target, host_proc, lease_file=None):
+def await_release(path, token, lease_file):
+    if lease_file is None:
+        raise ValueError('paused group restore requires an ownership lease')
+    while True:
+        check_lease(lease_file)
+        try:
+            value = json.loads(Path(path).read_text())
+        except FileNotFoundError:
+            time.sleep(.05)
+            continue
+        if value != {'token': token}:
+            raise ValueError('group release token does not match this execution generation')
+        return
+
+
+def supervise(work, target, host_proc, lease_file=None, release_file=None, release_token=None):
     if os.getpid() != 1:
         raise RuntimeError("private PID namespace required")
     host_init = os.readlink("self", dir_fd=host_proc)
@@ -122,13 +137,18 @@ def supervise(work, target, host_proc, lease_file=None):
     print(json.dumps([int(host_init), pid]), flush=True)
     # If the launcher disappears before persisting the identity, PID 1 exits.
     # Linux then tears down all tasks in this PID namespace.
-    if sys.stdin.buffer.readline() != b"resume\n":
+    expected = b'prepare\n' if release_file is not None else b'resume\n'
+    if sys.stdin.buffer.readline() != expected:
         return
+    if release_file is not None:
+        print('prepared', flush=True)
+        await_release(release_file, release_token, lease_file)
     os.kill(pid, signal.SIGCONT)
-    print("resumed", flush=True)
+    if release_file is None:
+        print("resumed", flush=True)
     _, status = os.waitpid(pid, 0)
     write_outcome(work, {"reason": "exited", "exit_code": os.waitstatus_to_exitcode(status)})
 
 
 if __name__ == "__main__":
-    supervise(Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]), sys.argv[4] if len(sys.argv) == 5 else None)
+    supervise(Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]), *sys.argv[4:])
