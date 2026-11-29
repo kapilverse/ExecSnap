@@ -1,6 +1,8 @@
 [Unit]
 Description=ExecSnap single-host checkpoint control plane
 After=network.target
+BindsTo=execsnap-worker.service
+After=execsnap-worker.service
 
 [Service]
 Type=simple
@@ -10,7 +12,8 @@ User=root
 Group=root
 Environment=EXECSNAP_STORE=/var/lib/execsnap
 Environment=EXECSNAP_TOKEN_FILE=/etc/execsnap/api.token
-ExecStart=/usr/local/bin/python3 /opt/execsnap/execsnap_service.py
+ExecStart=/usr/bin/python3 /opt/execsnap/execsnap_service.py --role api
+UMask=0077
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
