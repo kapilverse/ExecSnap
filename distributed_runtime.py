@@ -120,6 +120,8 @@ def artifact(engine, journal):
 def capture(engine, path):
     path = Path(path).resolve(strict=True)
     journal = json.loads(path.read_text())
+    if journal["state"] not in ("frozen", "capturing", "prepared"):
+        raise ValueError("checkpoint participant capture is no longer active")
     task = {"run": journal["run"], "lease_file": journal["lease_file"]}
     record = runtime(engine, task, journal["identity"])
     validate_frozen(record)
