@@ -9,6 +9,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -18,7 +19,6 @@ from coordinator_api import Client, APIError
 import execsnap
 from execsnap_service import load_token
 import migration_cli
-from store_lock import locked
 
 
 class Agent:
@@ -37,6 +37,7 @@ class Agent:
         self.processes = {}
         self.catalog = {}
         self.catalog_at = 0
+        self.catalog_thread = None
         self.stopping = False
 
     def save_session(self):
@@ -51,22 +52,32 @@ class Agent:
         execsnap.write_runtime(Path(task["lease_file"]), {"boot": self.boot, "deadline": deadline})
 
     def refresh_catalog(self):
+        if self.catalog_thread is not None and self.catalog_thread.is_alive():
+            return
         if self.catalog_at and time.monotonic() - self.catalog_at < 30:
             return
+        self.catalog_thread = threading.Thread(target=self.scan_catalog, daemon=True)
+        self.catalog_thread.start()
+
+    def scan_catalog(self):
+        # Immutable object reads can be slow. Keep lease heartbeats on the main loop.
         catalog = {}
-        with locked(self.store):
+        try:
             for ref in sorted((self.store / "refs").glob("*")):
                 if len(catalog) >= 128:
                     break
                 try:
                     metadata = execsnap.read_ref(ref.name)
                     identity = snapshot_identity(metadata)
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        migration_cli.check(argparse.Namespace(name=ref.name), execsnap)
+                    if self.catalog.get(ref.name) != identity:
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            migration_cli.check(argparse.Namespace(name=ref.name), execsnap)
                     catalog[ref.name] = identity
                 except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
                     continue
-        self.catalog, self.catalog_at = catalog, time.monotonic()
+            self.catalog = catalog
+        finally:
+            self.catalog_at = time.monotonic()
 
     def observe(self, task):
         if task.get("acked") or task["session"] != self.session:
@@ -128,7 +139,8 @@ class Agent:
         with (self.tasks_dir / (job["id"] + ".log")).open("ab") as log:
             process = subprocess.Popen(
                 [sys.executable, str(Path(execsnap.__file__).resolve()), "migration-restore",
-                 job["request"]["snapshot"], task["run"], "--lease-file", task["lease_file"]],
+                 job["request"]["snapshot"], task["run"], "--lease-file", task["lease_file"],
+                 "--expected-identity", job["request"]["identity"]],
                 env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
         self.processes[task["id"]] = process
         task["launcher_pid"] = process.pid
@@ -218,7 +230,14 @@ def main():
 
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
-    with locked(execsnap.ROOT / ("agent-" + name(args.node))):
+    import fcntl
+    directory = execsnap.ROOT / ("agent-" + name(args.node))
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "agent.lock").open("a") as ownership:
+        try:
+            fcntl.flock(ownership, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.exit(1, "another agent already owns this node state directory\n")
         agent = Agent(args.node, client, execsnap.ROOT)
         try:
             while not stop:
