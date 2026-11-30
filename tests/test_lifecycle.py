@@ -45,6 +45,47 @@ class LifecycleTests(unittest.TestCase):
                 execsnap.delete_snapshot(SimpleNamespace(name="base", apply=True))
         self.assertTrue((self.refs / "base").exists())
 
+    def test_delete_preserves_workspaces_and_their_base_reference(self):
+        with tempfile.TemporaryDirectory() as source:
+            (Path(source) / "value").write_text("original")
+            files = execsnap.capture_files(source)
+        self.snapshot("base", b"memory", files_object=files)
+        execsnap.publish_ref("other", execsnap.read_ref("base"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            for workspace in ("left", "right"):
+                execsnap.workspace(SimpleNamespace(source="base", name=workspace))
+            execsnap.delete_snapshot(SimpleNamespace(name="other", apply=True))
+        self.assertFalse((self.refs / "other").exists())
+        for apply in (False, True):
+            with contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaisesRegex(ValueError, "dependent"):
+                execsnap.delete_snapshot(SimpleNamespace(name="base", apply=apply))
+            plan = json.loads(out.getvalue())
+            self.assertFalse(plan["deleted"])
+            self.assertEqual(plan["dependent_count"], 2)
+            self.assertEqual(plan["dependents"], [{"kind": "workspace", "name": "left"},
+                                                 {"kind": "workspace", "name": "right"}])
+        (execsnap.ROOT / "workspaces/left/data/value").write_text("edited")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            execsnap.workspace_diff(SimpleNamespace(name="left"))
+        self.assertEqual(json.loads(out.getvalue())["changed"], ["value"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            execsnap.workspace_commit(SimpleNamespace(name="left", revision="revision"))
+        revision = execsnap.read_ref("revision")
+        self.assertEqual(revision["branched_from"], "base")
+        self.assertEqual((execsnap.files_object(revision) / "value").read_text(), "edited")
+
+    def test_unreadable_workspace_metadata_blocks_deletion(self):
+        self.snapshot("base", b"memory")
+        workspace = execsnap.ROOT / "workspaces" / "work"
+        workspace.mkdir(parents=True)
+        for metadata in (None, "{", "{}"):
+            with self.subTest(metadata=metadata):
+                if metadata is not None:
+                    (workspace / "workspace.json").write_text(metadata)
+                with self.assertRaisesRegex(ValueError, "work"):
+                    execsnap.delete_snapshot(SimpleNamespace(name="base", apply=True))
+                self.assertTrue((self.refs / "base").exists())
+
     def test_gc_only_deletes_after_explicit_apply(self):
         key = self.snapshot("base", b"referenced")
         orphan = execsnap.ROOT / "orphan"; orphan.mkdir(); (orphan / "inventory.img").write_bytes(b"orphan")
