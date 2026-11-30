@@ -9,6 +9,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import ssl
+import threading
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler, HTTPSHandler
@@ -32,9 +33,30 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class CoordinatorServer(ThreadingHTTPServer):
-    def __init__(self, address, handler, *, tls_context=None):
+    def __init__(self, address, handler, *, tls_context=None, max_connections=128):
+        if type(max_connections) is not int or not 1 <= max_connections <= 4096:
+            raise ValueError('max_connections must be between 1 and 4096')
+        self.request_slots = threading.BoundedSemaphore(max_connections)
         self.tls_context = tls_context
         super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        # Never block the accept loop behind idle clients. Closing an excess
+        # connection works for both plaintext and TLS before the handshake.
+        if not self.request_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.request_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.request_slots.release()
 
     def get_request(self):
         connection, address = super().get_request()
@@ -226,6 +248,7 @@ def main():
     parser.add_argument("--lease-seconds", type=int, default=20)
     parser.add_argument('--tls-cert', type=Path)
     parser.add_argument('--tls-key', type=Path)
+    parser.add_argument('--max-connections', type=int, default=128)
     args = parser.parse_args()
     if bool(args.tls_cert) != bool(args.tls_key):
         parser.error('--tls-cert and --tls-key must be supplied together')
@@ -243,7 +266,8 @@ def main():
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.minimum_version = ssl.TLSVersion.TLSv1_2
             context.load_cert_chain(args.tls_cert, args.tls_key)
-        server = CoordinatorServer((args.host, args.port), make_handler(coordinator, token), tls_context=context)
+        server = CoordinatorServer((args.host, args.port), make_handler(coordinator, token),
+                                   tls_context=context, max_connections=args.max_connections)
         import signal
         import threading
         def shutdown(signum, frame):
