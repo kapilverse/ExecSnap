@@ -149,6 +149,16 @@ class Coordinator:
         if row is None or not secrets.compare_digest(row[0], supplied):
             raise Unauthorized("invalid node credentials")
 
+    def rotate_node_token(self, node, token):
+        name(node)
+        if not isinstance(token, str) or not 32 <= len(token) <= 256:
+            raise ValueError('node token must contain 32–256 characters')
+        with self.transaction() as connection:
+            if not connection.execute('UPDATE nodes SET token_hash=? WHERE id=?',
+                                      (hashlib.sha256(token.encode()).hexdigest(), node)).rowcount:
+                raise ValueError('node not found')
+            self._event(connection, 'node-' + node, 'credential_rotated')
+
     def submit(self, request, key):
         if not isinstance(request, dict) or set(request) - {"snapshot", "identity", "run", "labels", "node"}:
             raise ValueError("invalid execution request")
