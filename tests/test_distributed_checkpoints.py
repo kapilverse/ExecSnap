@@ -2,7 +2,10 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
+import distributed_runtime
+import execsnap
 from coordination import Coordinator, Conflict
 
 
@@ -75,6 +78,35 @@ class CheckpointBarrierTests(unittest.TestCase):
         self.assertEqual(item["state"], "aborted")
         self.assertIsNone(item["manifest"])
         self.assertTrue(all(command["action"] == "release" for command in self.commands().values()))
+
+    def test_preflight_failure_survives_restart_and_aborts_checkpoint(self):
+        group = self.create()
+        command = self.commands()["a"]
+        store = self.database.parent / "store"
+        directory = store / "agent-a" / "checkpoints"
+        with patch.object(execsnap, "ROOT", store), patch.object(distributed_runtime, "send") as send:
+            with self.assertRaisesRegex(ValueError, "assignment is stale") as failure:
+                distributed_runtime.handle(execsnap, None, command, directory)
+            self.assertFalse(distributed_runtime.journal_path(directory, command).exists())
+            distributed_runtime.failed(execsnap, command, directory, failure.exception)
+
+            self.coordinator = Coordinator(self.database, lease_seconds=20, clock=lambda: self.now)
+            command = self.commands()["a"]
+            report = distributed_runtime.report(execsnap, command, directory)
+            self.assertEqual(report, {**distributed_runtime.proof(command), "state": "failed",
+                                      "error": str(failure.exception)})
+            release, = self.heartbeat("a", checkpoint_reports=[report])["checkpoints"]
+            item = self.coordinator.checkpoints.get(group["id"])
+            self.assertEqual(item["state"], "aborted")
+            self.assertEqual(item["error"], str(failure.exception))
+            self.assertIsNone(item["manifest"])
+
+            self.assertEqual(release["action"], "release")
+            distributed_runtime.handle(execsnap, None, release, directory)
+            released = distributed_runtime.report(execsnap, release, directory)
+            self.assertEqual(released["state"], "released")
+            self.assertEqual(self.heartbeat("a", checkpoint_reports=[released])["checkpoints"], [])
+            send.assert_not_called()
 
     def test_deadline_aborts_and_late_prepare_cannot_commit(self):
         group, commands = self.prepare()
