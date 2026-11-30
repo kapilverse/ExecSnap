@@ -9,6 +9,8 @@ from pathlib import Path
 import secrets
 import sqlite3
 import ssl
+import socket
+import math
 import threading
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -33,10 +35,14 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class CoordinatorServer(ThreadingHTTPServer):
-    def __init__(self, address, handler, *, tls_context=None, max_connections=128):
+    def __init__(self, address, handler, *, tls_context=None, max_connections=128, request_deadline=30):
         if type(max_connections) is not int or not 1 <= max_connections <= 4096:
             raise ValueError('max_connections must be between 1 and 4096')
         self.request_slots = threading.BoundedSemaphore(max_connections)
+        if (isinstance(request_deadline, bool) or not isinstance(request_deadline, (int, float))
+                or not math.isfinite(request_deadline) or request_deadline <= 0):
+            raise ValueError('request_deadline must be positive and finite')
+        self.request_deadline = request_deadline
         self.tls_context = tls_context
         super().__init__(address, handler)
 
@@ -53,9 +59,18 @@ class CoordinatorServer(ThreadingHTTPServer):
             raise
 
     def process_request_thread(self, request, client_address):
+        def expire():
+            try:
+                request.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        deadline = threading.Timer(self.request_deadline, expire)
+        deadline.daemon = True
+        deadline.start()
         try:
             super().process_request_thread(request, client_address)
         finally:
+            deadline.cancel()
             self.request_slots.release()
 
     def get_request(self):
@@ -155,6 +170,8 @@ def make_handler(coordinator, admin_token):
                 raise ValueError("unsupported node request")
             if not secrets.compare_digest(token, admin_token):
                 raise Unauthorized("invalid administrator credentials")
+            if method == 'GET' and self.path == '/v1/status':
+                return coordinator.operational_status()
             if method == "GET" and self.path == "/v1/nodes":
                 return {"cluster": coordinator.cluster_id(), "nodes": coordinator.list_nodes()}
             if method == 'GET' and len(parts) == 5 and parts[1:3] == ['v1', 'requests']:
@@ -227,6 +244,12 @@ def make_handler(coordinator, admin_token):
                 return self.send(HTTPStatus.OK, {'status': 'ready'})
             try:
                 if hasattr(coordinator, 'operation'):
+                    parts = self.path.split('/')
+                    node_route = (len(parts) == 5 and parts[1:3] == ['v1', 'nodes']
+                                  and parts[4] in ('heartbeat', 'jobs'))
+                    if not node_route and not secrets.compare_digest(
+                            self.headers.get('Authorization', ''), 'Bearer ' + admin_token):
+                        raise Unauthorized('invalid administrator credentials')
                     with coordinator.operation() as authority:
                         result = self.route(method, authority)
                     self.send(HTTPStatus.OK, result)
@@ -269,7 +292,7 @@ def main():
     parser.add_argument("--lease-seconds", type=int, default=20)
     parser.add_argument('--tls-cert', type=Path)
     parser.add_argument('--tls-key', type=Path)
-    parser.add_argument('--max-connections', type=int, default=128)
+    parser.add_argument('--max-connections', type=int)
     args = parser.parse_args()
     if bool(args.tls_cert) != bool(args.tls_key):
         parser.error('--tls-cert and --tls-key must be supplied together')
@@ -283,7 +306,7 @@ def main():
         coordinator = ReplicatedCoordinator(EtcdStore(
             args.etcd_endpoint, args.etcd_state_key, ca=args.etcd_ca,
             cert=args.etcd_cert, private_key=args.etcd_private_key,
-            token=load_token(args.etcd_token_file) if args.etcd_token_file else None), args.lease_seconds)
+            token_file=args.etcd_token_file), args.lease_seconds)
         if args.bootstrap_etcd:
             with coordinator.operation(initialize=True):
                 pass
@@ -305,7 +328,8 @@ def main():
             context.minimum_version = ssl.TLSVersion.TLSv1_2
             context.load_cert_chain(args.tls_cert, args.tls_key)
         server = CoordinatorServer((args.host, args.port), make_handler(coordinator, token),
-                                   tls_context=context, max_connections=args.max_connections)
+                                   tls_context=context, max_connections=(args.max_connections if args.max_connections is not None
+                                                                         else (8 if args.etcd_endpoint else 128)))
         import signal
         import threading
         def shutdown(signum, frame):
