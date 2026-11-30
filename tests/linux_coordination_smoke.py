@@ -42,6 +42,7 @@ def main():
     parser.add_argument('--recovery-test', action='store_true')
     parser.add_argument("--remote-node")
     parser.add_argument("--remote-project")
+    parser.add_argument('--etcd-endpoint', help='use a disposable key in this test etcd authority')
     args = parser.parse_args()
     args.checkpoint_test = args.checkpoint_test or args.recovery_test
     if args.remote_node and (args.remote_node.startswith("-") or not args.remote_project):
@@ -57,7 +58,7 @@ def main():
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
-    client = Client(url, (root / "admin.token").read_text().strip(), timeout=1)
+    client = Client(url, (root / "admin.token").read_text().strip(), timeout=5 if args.etcd_endpoint else 1)
     children = []
     logs = []
 
@@ -85,6 +86,10 @@ def main():
     lease_seconds = 10 if args.checkpoint_test else 6
     command = [sys.executable, str(PROJECT / "coordinator_api.py"), "--database", str(root / "cluster.db"),
                "--token-file", str(root / "admin.token"), "--port", str(port), "--lease-seconds", str(lease_seconds)]
+    if args.etcd_endpoint:
+        command[2:4] = ['--etcd-endpoint', args.etcd_endpoint,
+                        '--etcd-state-key', '/execsnap/tests/' + root.name]
+        subprocess.run(command + ['--bootstrap-etcd'], check=True, timeout=30)
     coordinator = spawn(command, "coordinator")
     source = None
     try:
