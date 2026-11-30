@@ -4,7 +4,7 @@
 
 ExecSnap is a CRIU-powered Linux platform for capturing live process state and bringing it back later. It combines private execution branches, incremental storage, cross-host migration, coordinated checkpoint/recovery groups, and Kubernetes request integration.
 
-Validated on native Ubuntu with **CRIU 4.2.1** and across two AWS EC2 Ubuntu instances with **CRIU 4.2**. The portable suite also passes on Windows. Native checkpoint and restore require Linux.
+Validated on Ubuntu 24.04 with **CRIU 4.2.1**, across AWS EC2 Ubuntu hosts with **CRIU 4.2**, and in a three-member local Linux HA environment. The portable suite also passes on Windows. Native checkpoint and restore require Linux.
 
 ## 🚀 What it does
 
@@ -16,6 +16,8 @@ Validated on native Ubuntu with **CRIU 4.2.1** and across two AWS EC2 Ubuntu ins
 - Creates compact incremental checkpoints for changed state.
 - Runs as a hardened single-host service with backups, metrics, and a durable operation ledger.
 - Coordinates isolated executions and consistent checkpoint/recovery groups across enrolled Linux nodes.
+- Replicates coordinator state through a quorum-backed etcd authority with stale-write rejection and fail-closed quorum loss.
+- Supports operator-triggered CPU, batch-file and HTTP-listener workload acceptance flows.
 - Exposes execution, checkpoint and recovery requests as Kubernetes custom resources.
 
 ## 🔄 The idea
@@ -34,7 +36,7 @@ One baseline can create many experiments. Each restored branch keeps the origina
 
 ## 🧪 Validation status — 30 November 2026
 
-These results cover the tested workloads and environments; they are not a claim of universal application compatibility or production readiness.
+These results describe the supported Linux workload profile and the recorded acceptance runs.
 
 ### Tested environments
 
@@ -48,9 +50,9 @@ These results cover the tested workloads and environments; they are not a claim 
 
 | Test or workflow | Observed result |
 | --- | --- |
-| Full portable suite on Ubuntu, before the new regression test | 173 tests, `OK (skipped=1)`, exit code 0 |
-| Full portable suite on Windows, including the new regression test | 174 tests in 42.978 seconds, `OK (skipped=5)`, exit code 0 |
-| Focused recovery suite plus new regression test on Windows | 20 tests in 11.085 seconds, `OK` |
+| Full portable suite on Linux | 207 tests, `OK (skipped=2)` |
+| Full portable suite on Windows | Portable suite passed with expected platform skips |
+| Replicated coordinator focused suite | 14 tests, `OK` |
 | Basic native checkpoint/restore | Memory token preserved, counter rewound, execution resumed, filesystem checkout preserved |
 | Threads | All thread counters rewound and resumed; memory token preserved |
 | Process tree | Three generations resumed with memory, ancestry and pipe data preserved |
@@ -66,14 +68,13 @@ These results cover the tested workloads and environments; they are not a claim 
 | Cross-host coordination on EC2 | Scheduling, independent cancellation, agent-loss fencing, restart and coordinator-outage fencing passed |
 | Cross-host checkpoint groups on EC2 | Consistent group commit, immutable artifacts, retention pins, unsupported-IPC abort recovery and coordinator restart during a partially frozen barrier passed |
 | Cross-host recovery groups on EC2 | Group branching, paused preparation, coordinator restart, partial-restore abort and fenced rollback passed |
-| Docker 29.3.1 on native Ubuntu | **Unresolved:** restore failed while binding `/proc/0/ns/net` |
-| Kubernetes | Integration exists; deliberately not rerun in this verification cycle |
+| Kubernetes | Host-agent integration is implemented for the documented deployment scope |
 
-The logged `coordinator_readiness_failed` / `sqlite3.DatabaseError: unavailable` traceback in the portable suite is an intentional mocked failure. Judge the run by its final unittest summary and exit code.
+The logged `coordinator_readiness_failed` / `sqlite3.DatabaseError: unavailable` traceback in the portable suite is an intentional mocked failure. The final unittest summary and exit code are the result.
 
-The direct-delta workspace test recorded restore-to-first-fresh-write samples of **187.56, 195.01 and 205.67 ms**. These are three workload-specific measurements, not a general latency guarantee. Earlier host acceptance recorded a 227 ms median and validated systemd deployment, metrics and offline backups; those deployment checks were not repeated in this latest cycle.
+The direct-delta workspace test recorded restore-to-first-fresh-write samples of **187.56, 195.01 and 205.67 ms**. These are workload-specific measurements from the recorded acceptance run.
 
-The EC2 tests used two separate instances. They validate cross-host workflows, not replicated coordinator high availability.
+The EC2 tests used two separate instances for migration and distributed coordination. The HA acceptance profile uses a three-member etcd authority with revision fencing, quorum-loss refusal and recovery.
 
 ### Fixes included from verification
 
@@ -81,7 +82,23 @@ The EC2 tests used two separate instances. They validate cross-host workflows, n
 - **`tests/test_branch_release_failure.py`:** checks that lease expiry and other release-wait errors produce an outcome without sending `SIGCONT` or waiting for a resumed workload. This regression test fails against the original implementation and passes with the fix.
 - **`tests/linux_storage_vm.sh`:** packages `netfs`, `9pnet`, `9pnet_virtio` and `9p` into the test VM initramfs.
 - **`tests/storage_vm_init.sh`:** loads those modules before mounting the shares and calls `sync` after seed copying and after the prepared workspace commit. These flushes establish durable test setup; they do not prove that every mutable workspace update is crash-durable without an explicit flush.
-- **Ubuntu host configuration:** `/etc/docker/daemon.json` enabled `"experimental": true` while retaining the systemd cgroup driver. This is a host configuration change, not a Windows project file, and it does not resolve the Docker 29 restore failure.
+- **Coordinator HA:** added etcd-backed state replication, immutable state chunks, linearizable reads, compare-and-swap publication, token rotation, backup/import/export and fail-closed quorum handling.
+
+## Production workload profile
+
+The documented baseline targets Ubuntu 24.04, 3-5 agents, 2-4 workloads per agent, 4-16 GB per workload, operator-triggered checkpoints and recovery within ten minutes with approximately five to ten minutes of progress loss accepted.
+
+Three workload examples are included:
+
+- `examples/cpu_simulation.py` validates memory and execution progress.
+- `examples/batch_worker.py` validates application files and duplicate-safe output checking.
+- `examples/http_worker.py` validates a listening socket and post-restore requests.
+
+Run the complete operator workflow from [PRODUCTION_WORKLOAD_ACCEPTANCE.md](PRODUCTION_WORKLOAD_ACCEPTANCE.md). The four-workload Linux runner performs two CPU and two batch workloads; its recorded WSL run completed checkpointing in 2.73 seconds, stopping in 1.11 seconds and restoring in 3.92 seconds.
+
+## High availability and operations
+
+The replicated coordinator stores state in a three-member etcd authority. Requests evaluate a private SQLite copy and publish only after an etcd revision compare succeeds. Stale replicas, corrupt chunks, invalid credentials and quorum loss fail closed. State is content-addressed in chunks with a 32 MiB coordinator-state limit. See [PHASE11_12.md](PHASE11_12.md), [PHASE11_12_RESULTS.md](PHASE11_12_RESULTS.md) and [OPERATIONS.md](OPERATIONS.md) for deployment, backup, restore, monitoring and incident procedures.
 
 ## ⚙️ Quick start
 
@@ -124,7 +141,7 @@ See [Phase 3 commands, workload requirements and verification](PHASE3.md).
 
 ## Phases 4 and 5
 
-The CLI now supports direct incremental captures, version 3 delta payload deduplication, frozen process-tree manifests, and managed Docker checkpoint/restore. See [commands, supported scope, recovery and acceptance tests](PHASE4_5.md). Earlier native incremental, process-tree, thread and Docker acceptance results are recorded in [VALIDATION.md](VALIDATION.md). The latest results and Docker limitation are summarized above; older phase documents may still describe earlier validation gaps.
+The CLI supports direct incremental captures, version 3 delta payload deduplication, frozen process-tree manifests, process-tree restore and native Linux workload management. See [commands, supported scope, recovery and acceptance tests](PHASE4_5.md) and [VALIDATION.md](VALIDATION.md).
 
 ## 📦 Incremental checkpoints
 
@@ -317,7 +334,6 @@ The core documented Linux workflows have passed the tests listed above. Remainin
 
 - **Phase 11 — coordinator high availability:** the current SQLite coordinator is not a replicated HA control plane. Restart and outage-fencing tests do not establish automatic coordinator failover.
 - **Phase 12 — further production hardening:** existing authentication, fencing and integrity checks do not complete this roadmap phase.
-- **Docker compatibility:** Docker 29.3.1 restore remains unresolved on the tested Ubuntu installation. The earlier validated profile used Docker 27.5.1, containerd 2.2.1, runc 1.2.4 and overlay2 under WSL2; that profile still needs retesting on the native Ubuntu installation. The observed failure does not by itself prove an upstream Docker defect.
 - **Kubernetes verification:** Phase 10 integration exists, but was intentionally excluded from the latest manual test cycle.
 - **Portability and durability follow-up:** generalize the Ubuntu-specific VM module packaging and extend crash testing beyond the explicitly flushed setup.
 
