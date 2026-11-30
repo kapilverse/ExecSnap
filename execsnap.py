@@ -910,15 +910,18 @@ def branch_run(args):
     pid = restore(argparse.Namespace(name=args.name, sandbox=True, binding=binding))
     if pid is None:
         raise RuntimeError("sandboxed restore did not report a PID")
-    if not process_alive(pid):
-        raise RuntimeError("restore completed but the recorded restored PID is not alive")
+    try:
+        identity = branch_runtime.identity(pid)
+    except (FileNotFoundError, ProcessLookupError) as exc:
+        raise RuntimeError("restore completed but the recorded restored PID is not alive") from exc
     runs.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps({
+    write_runtime(target, {
         "name": args.name, "pid": pid, "workload_pid": pid,
+        "identity": identity, "state": "running",
         "restored_from": args.source, "snapshot": args.name, **attachment,
         "created_at": time.time(), "managed": True,
         "isolated": True, "isolation_mode": "criu-ns-pid-mount"
-    }, indent=2) + "\n")
+    }, exclusive=True)
     print(f"branch-run {args.name} pid={pid}")
 
 
@@ -958,25 +961,32 @@ def status(args):
 
 def stop_run(args):
     _, data = run_metadata(args.name)
-    pid = data.get("workload_pid", data.get("pid"))
-    if data.get("isolation_mode") == "independent":
-        if data.get("state") in ("prepared", "running") and branch_alive(data):
-            try:
-                fd = os.pidfd_open(pid)
-            except ProcessLookupError:
-                return
-            try:
-                if branch_alive(data):
-                    signal.pidfd_send_signal(fd, signal.SIGKILL if data.get('state') == 'prepared' else signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            finally:
-                os.close(fd)
+    pid = data.get("workload_pid")
+    independent = data.get("isolation_mode") == "independent"
+    if data.get("state") == "stopped" or (independent and data.get("state") not in ("prepared", "running")):
         return
-    if not process_alive(pid):
+    if type(pid) is not int or pid <= 1 or not data.get("identity"):
+        raise ValueError("cannot safely stop this run: no verified workload PID and identity")
+    if sys.platform != "linux":
+        raise RuntimeError("stop requires Linux")
+    if not branch_alive(data):
         print(f"{args.name} already stopped")
         return
-    os.kill(pid, signal.SIGTERM)
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        raise RuntimeError("stop requires Linux with pidfd support")
+    try:
+        fd = os.pidfd_open(pid)
+        try:
+            if not branch_alive(data):
+                print(f"{args.name} already stopped")
+                return
+            sig = signal.SIGKILL if independent and data.get("state") == "prepared" else signal.SIGTERM
+            signal.pidfd_send_signal(fd, sig)
+        finally:
+            os.close(fd)
+    except ProcessLookupError:
+        print(f"{args.name} already stopped")
+        return
     print(f"stopped {args.name} pid={pid}")
 
 
@@ -1150,12 +1160,19 @@ def run(args):
             raise RuntimeError(f"unable to attach process to cgroup: {exc}") from exc
     metadata = ROOT / "runs"
     metadata.mkdir(parents=True, exist_ok=True)
-    (metadata / f"{args.name}.json").write_text(json.dumps({
+    try:
+        identity = branch_runtime.identity(workload_pid)
+        if args.isolated and workload_pid != process.pid and str(workload_pid) not in children_file.read_text().split():
+            raise ProcessLookupError(workload_pid)
+    except (FileNotFoundError, ProcessLookupError):
+        identity = None  # A short-lived workload may already have exited.
+    write_runtime(metadata / f"{args.name}.json", {
         "name": args.name, "pid": process.pid, "workload_pid": workload_pid,
+        "identity": identity, "state": "running" if identity is not None else "stopped",
         "isolated": args.isolated, "checkpointable": getattr(args, "checkpointable", False),
         "command": program, "created_at": time.time(),
         "cgroup": str(cgroup_path) if cgroup_path else None
-    }, indent=2) + "\n")
+    }, exclusive=True)
     print(f"pid={process.pid} workload_pid={workload_pid} isolated={args.isolated} log={logs / (args.name + '.log')}")
 
 
@@ -1178,6 +1195,13 @@ def verify(args):
     print(f"verified {args.name} {key}")
 
 
+def validate_snapshot_parent(name, parent):
+    if parent is not None:
+        if not isinstance(parent, str):
+            raise ValueError(f"invalid parent in snapshot reference {name}")
+        snapshot_path(parent)
+
+
 def history(args):
     """Read the lineage of a named reference, newest first."""
     entries = []
@@ -1193,8 +1217,7 @@ def history(args):
             child = f" (parent of {entries[-1]['name']})" if entries else ""
             raise ValueError(f"missing snapshot reference {name}{child}") from None
         parent = ref.get("branched_from")
-        if parent is not None and not isinstance(parent, str):
-            raise ValueError(f"invalid parent in snapshot reference {name}")
+        validate_snapshot_parent(name, parent)
         entries.append({"name": name, "parent": parent, "object": ref["object"],
                         "files_object": ref.get("files_object")})
         name = parent
@@ -1213,6 +1236,31 @@ def inspect_snapshot(args):
                       "total_bytes": sum(item["bytes"] for item in files.values())}, indent=2))
 
 
+def audit_snapshot_history(parents):
+    """Check each parent link once, even when many branches share ancestors."""
+    checked = set()
+    errors = []
+    for name in parents:
+        chain = set()
+        while name is not None and name not in checked:
+            if name in chain:
+                errors.append({"reference": name, "error": f"cycle in snapshot history at {name}"})
+                break
+            chain.add(name)
+            parent = parents[name]
+            try:
+                validate_snapshot_parent(name, parent)
+            except ValueError as exc:
+                errors.append({"reference": name, "error": str(exc)})
+                break
+            if parent is not None and parent not in parents:
+                errors.append({"reference": name, "error": f"missing or unreadable parent reference {parent}"})
+                break
+            name = parent
+        checked.update(chain)
+    return errors
+
+
 def audit_store():
     errors, references, objects = [], {}, {}
     from incremental import read_block
@@ -1225,13 +1273,17 @@ def audit_store():
             blocks[block.name] = "invalid"
             errors.append({"block": block.name, "error": str(exc)})
     refs_dir, objects_dir = ROOT / "refs", ROOT / "objects"
+    parents = {}
     for ref in sorted(refs_dir.iterdir()) if refs_dir.exists() else []:
         try:
             if ref.is_symlink() or not ref.is_file():
                 raise ValueError("reference must be a regular file")
-            references[ref.name] = read_ref(ref.name)["object"]
+            data = read_ref(ref.name)
+            references[ref.name] = data["object"]
+            parents[ref.name] = data.get("branched_from")
         except (OSError, ValueError) as exc:
             errors.append({"reference": ref.name, "error": str(exc)})
+    errors.extend(audit_snapshot_history(parents))
     for obj in sorted(objects_dir.iterdir()) if objects_dir.exists() else []:
         try:
             if digest(obj) != obj.name:
@@ -1290,9 +1342,23 @@ def audit_store():
             "filesystem_objects": files, "unreferenced_filesystem_objects": sorted(set(files) - file_refs), "errors": errors}
 
 
+def workspace_metadata(directory):
+    path = directory / "workspace.json"
+    try:
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError("expected a regular metadata file")
+        meta = json.loads(path.read_text())
+        if not isinstance(meta, dict) or not isinstance(meta.get("source"), str):
+            raise ValueError("missing workspace source")
+        snapshot_path(meta["source"])
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ValueError(f"cannot read metadata for workspace {directory.name}: {exc}") from exc
+    return meta
+
+
 def snapshot_dependents(name):
-    """References and incremental archives that make a snapshot non-deletable."""
-    snapshot_path(name)
+    """List store entries that still need this snapshot reference."""
+    target = snapshot_path(name)
     dependents = []
     pin = ROOT / "checkpoint_pins" / name
     if pin.exists() or pin.is_symlink():
@@ -1310,6 +1376,15 @@ def snapshot_dependents(name):
         if ref.is_file() and not ref.is_symlink() and ref.name != name:
             if read_ref(ref.name).get("branched_from") == name:
                 dependents.append({"kind": "snapshot", "name": ref.name})
+    workspaces = ROOT / "workspaces"
+    if workspaces.resolve() != workspaces:
+        raise ValueError("unsafe workspaces directory")
+    for directory in sorted(workspaces.iterdir()) if workspaces.exists() else []:
+        if not directory.is_symlink() and directory.is_file():
+            continue
+        meta = workspace_metadata(directory)
+        if snapshot_path(meta["source"]) == target:
+            dependents.append({"kind": "workspace", "name": directory.name})
     import zipfile
     for archive in sorted((ROOT / "deltas").glob("*.zip")):
         try:
@@ -1333,7 +1408,7 @@ def delete_snapshot(args):
             "deleted": False}
     if dependents:
         print(json.dumps(plan, indent=2))
-        raise ValueError("snapshot has dependent branches, deltas or checkpoint sets")
+        raise ValueError("snapshot has dependents; see the deletion plan")
     if not getattr(args, "apply", False):
         print(json.dumps(plan, indent=2))
         return
@@ -1390,9 +1465,7 @@ def workspace_base(name):
     data = directory / "data"
     if data.resolve() != data or not data.is_dir():
         raise ValueError("workspace data must be an existing real directory")
-    meta = json.loads((directory / "workspace.json").read_text())
-    if not isinstance(meta, dict) or not isinstance(meta.get("source"), str):
-        raise ValueError("invalid workspace metadata")
+    meta = workspace_metadata(directory)
     ref = read_ref(meta["source"])
     if not ref.get("files_object") or ref["files_object"] != meta.get("files_object"):
         raise ValueError("workspace base does not match its snapshot reference")
