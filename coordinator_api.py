@@ -138,7 +138,8 @@ def make_handler(coordinator, admin_token):
                 raise ValueError("request must be a JSON object")
             return value
 
-        def route(self, method):
+        def route(self, method, authority=None):
+            coordinator = authority if authority is not None else self.server_coordinator
             parts = self.path.split("/")
             supplied = self.headers.get("Authorization", "")
             if not supplied.startswith("Bearer "):
@@ -200,6 +201,9 @@ def make_handler(coordinator, admin_token):
             if len(parts) == 5 and parts[1:3] == ["v1", "nodes"] and parts[4] == "enabled":
                 coordinator.enable(parts[3], request["enabled"])
                 return {"node": parts[3], "enabled": request["enabled"]}
+            if len(parts) == 5 and parts[1:3] == ['v1', 'nodes'] and parts[4] == 'rotate-token':
+                coordinator.rotate_node_token(parts[3], request['token'])
+                return {'rotated': parts[3]}
             raise ValueError("unknown endpoint")
 
         def handle_request(self, method):
@@ -207,6 +211,9 @@ def make_handler(coordinator, admin_token):
                 return self.send(HTTPStatus.OK, {"status": "ok"})
             if method == "GET" and self.path == "/readyz":
                 try:
+                    if hasattr(coordinator, 'ready'):
+                        coordinator.ready()
+                        return self.send(HTTPStatus.OK, {'status': 'ready'})
                     # Check the durable coordinator identity on a fresh connection.
                     # Keep liveness separate so a temporary storage failure does
                     # not restart the process while ownership is being resolved.
@@ -219,7 +226,12 @@ def make_handler(coordinator, admin_token):
                     return self.send(HTTPStatus.SERVICE_UNAVAILABLE, {'status': 'unavailable'})
                 return self.send(HTTPStatus.OK, {'status': 'ready'})
             try:
-                self.send(HTTPStatus.OK, self.route(method))
+                if hasattr(coordinator, 'operation'):
+                    with coordinator.operation() as authority:
+                        result = self.route(method, authority)
+                    self.send(HTTPStatus.OK, result)
+                else:
+                    self.send(HTTPStatus.OK, self.route(method))
             except Unauthorized as exc:
                 self.send(HTTPStatus.UNAUTHORIZED, {"error": str(exc)})
             except Conflict as exc:
@@ -236,12 +248,21 @@ def make_handler(coordinator, admin_token):
         def do_POST(self):
             self.handle_request("POST")
 
+    Handler.server_coordinator = coordinator
     return Handler
 
 
 def main():
     parser = argparse.ArgumentParser(description="ExecSnap single durable coordinator")
-    parser.add_argument("--database", required=True)
+    backend = parser.add_mutually_exclusive_group(required=True)
+    backend.add_argument("--database")
+    backend.add_argument('--etcd-endpoint')
+    parser.add_argument('--etcd-state-key', default='/execsnap/v1/state')
+    parser.add_argument('--etcd-ca')
+    parser.add_argument('--etcd-cert')
+    parser.add_argument('--etcd-private-key')
+    parser.add_argument('--etcd-token-file', type=Path)
+    parser.add_argument('--bootstrap-etcd', action='store_true')
     parser.add_argument("--token-file", type=Path, required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8790)
@@ -253,14 +274,31 @@ def main():
     if bool(args.tls_cert) != bool(args.tls_key):
         parser.error('--tls-cert and --tls-key must be supplied together')
     os.umask(0o077)
-    database = Path(args.database).resolve()
     token = load_token(args.token_file)
     # A single local coordinator owns this database throughout its lifetime.
     from store_lock import locked
-    with locked(database.parent / (database.name + ".owner")):
+    from contextlib import nullcontext
+    if args.etcd_endpoint:
+        from replicated_coordinator import EtcdStore, ReplicatedCoordinator
+        coordinator = ReplicatedCoordinator(EtcdStore(
+            args.etcd_endpoint, args.etcd_state_key, ca=args.etcd_ca,
+            cert=args.etcd_cert, private_key=args.etcd_private_key,
+            token=load_token(args.etcd_token_file) if args.etcd_token_file else None), args.lease_seconds)
+        if args.bootstrap_etcd:
+            with coordinator.operation(initialize=True):
+                pass
+            return
+        owner = nullcontext()
+    else:
+        if args.bootstrap_etcd:
+            parser.error('--bootstrap-etcd requires --etcd-endpoint')
+        database = Path(args.database).resolve()
+        owner = locked(database.parent / (database.name + '.owner'))
+    with owner:
         # Schema initialization and migrations are writes too: a standby must
         # not touch the database before it owns the coordinator lock.
-        coordinator = Coordinator(database, lease_seconds=args.lease_seconds)
+        if args.database:
+            coordinator = Coordinator(database, lease_seconds=args.lease_seconds)
         context = None
         if args.tls_cert:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
