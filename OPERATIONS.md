@@ -5,15 +5,18 @@
 The coordinator uses a local SQLite database. Its owner lock permits local
 process standby only. Do not put the database on a shared network filesystem
 or run independent copies behind a load balancer: neither is replicated HA.
-Phase 11 remains incomplete. Docker is excluded from the current work.
+For replicated authority use the opt-in etcd backend described in
+[PHASE11_12.md](PHASE11_12.md). Never load-balance independent SQLite files.
+Docker is excluded from the current work.
 
 ## Resource limits
 
 `coordinator_api.py --max-connections 128` bounds simultaneous request workers.
 Excess connections are closed, including TLS connections before handshake.
-Socket inactivity is limited to ten seconds. This is not a total request
-deadline or a rate limit; deploy an ingress with total request deadlines and
-per-client limits for exposed services. Keep agent heartbeat traffic protected
+Socket inactivity is limited to ten seconds, with a thirty-second total socket
+deadline. Replicated mode defaults to eight workers. The socket deadline does
+not cancel a database operation already in flight: reconcile uncertain results
+using request keys. Deploy ingress per-client limits. Keep heartbeat traffic protected
 from administrative load. Tune the limit using the actual agent count.
 
 ## Backup and recovery
