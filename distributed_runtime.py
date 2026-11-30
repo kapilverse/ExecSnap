@@ -260,6 +260,12 @@ def report(engine, command, directory):
 def failed(engine, command, directory, error):
     directory.mkdir(parents=True, exist_ok=True)
     path = journal_path(directory, command)
-    journal = json.loads(path.read_text()) if path.exists() else {
-        "proof": proof(command), "snapshot": command["snapshot"], "run": None}
-    engine.write_runtime(path, {**journal, "state": "failed", "capture_incomplete": journal["state"] == "capturing" or journal.get("capture_incomplete", False), "error": str(error)[:1024]})
+    if path.exists():
+        journal = json.loads(path.read_text())
+        capture_incomplete = journal["state"] == "capturing" or journal.get("capture_incomplete", False)
+    else:
+        # Freeze writes the journal before signalling the workload.
+        journal = {"proof": proof(command), "snapshot": command["snapshot"], "run": None}
+        capture_incomplete = False
+    engine.write_runtime(path, {**journal, "state": "failed", "capture_incomplete": capture_incomplete,
+                                "error": str(error)[:1024]})
