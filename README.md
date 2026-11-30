@@ -1,6 +1,6 @@
-# ⚡ ExecSnap
+#  ExecSnap
 
-> **Checkpoint a running Linux process. Branch it. Restore it. Keep going.**
+ **Checkpoint a running Linux process. Branch it. Restore it. Keep going.**
 
 ExecSnap is a CRIU-powered Linux platform for capturing live process state and bringing it back later. It combines private execution branches, incremental storage, cross-host migration, coordinated checkpoint/recovery groups, and Kubernetes request integration.
 
@@ -34,7 +34,7 @@ flowchart LR
 
 One baseline can create many experiments. Each restored branch keeps the original memory state while writing to its own private data directory.
 
-## 🧪 Validation status — 30 November 2026
+## 🧪 Validation status 
 
 These results describe the supported Linux workload profile and the recorded acceptance runs.
 
