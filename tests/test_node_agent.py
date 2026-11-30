@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 import execsnap
 import migration_cli
 import node_agent
+from coordination import Coordinator
 
 
 class NodeAgentTests(unittest.TestCase):
@@ -19,6 +20,55 @@ class NodeAgentTests(unittest.TestCase):
         agent.tasks_dir.mkdir()
         task = dict(id='job', session='session', fence='fence', run='run', lease_file='lease', phase='launching')
         return agent, task
+
+    def test_unstarted_assignment_reports_its_outcome_to_coordinator(self):
+        identity = 'a' * 64
+        cases = [
+            ('missing', {}, False, False, 'failed', 'checkpoint'),
+            ('replaced', {'base': 'b' * 64}, False, False, 'failed', 'checkpoint'),
+            ('shutdown', {'base': identity}, True, False, 'failed', 'stopping'),
+            ('cancel', {'base': identity}, False, True, 'cancelled', 'cancel'),
+        ]
+        for case, catalog, stopping, cancel, expected, reason in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as root:
+                agent, _ = self.observation_agent(root)
+                agent.boot, agent.catalog, agent.stopping = 'boot', catalog, stopping
+                coordinator = Coordinator(Path(root) / 'cluster.db')
+                coordinator.add_node('node', 'n' * 48, 1, {})
+                job = coordinator.submit({'snapshot': 'base', 'identity': identity, 'run': 'work'}, 'request')
+                heartbeat = dict(session=agent.session, boot=agent.boot, catalog={'base': identity}, reports=[])
+                assigned, = coordinator.heartbeat('node', heartbeat)['jobs']
+                if cancel:
+                    coordinator.cancel(job['id'])
+                    assigned, = coordinator.heartbeat('node', heartbeat)['jobs']
+                with patch.object(node_agent.subprocess, 'Popen') as launch:
+                    agent.launch(assigned, 1000)
+                    launch.assert_not_called()
+                # Reconcile from disk, as on a same-boot restart before the next heartbeat.
+                task = json.loads((agent.tasks_dir / (job['id'] + '.json')).read_text())
+                self.assertEqual(json.loads(Path(task['lease_file']).read_text())['deadline'], 0)
+                heartbeat.update(catalog=catalog, reports=[agent.observe(task)])
+                for _ in range(2):
+                    self.assertEqual(coordinator.heartbeat('node', heartbeat)['jobs'], [])
+                recorded, = coordinator.list_jobs()
+                self.assertEqual(recorded['state'], expected)
+                self.assertIn(reason, recorded['error'])
+
+    def test_legacy_cancelled_prelaunch_record_cannot_report_success(self):
+        with tempfile.TemporaryDirectory() as root:
+            agent, task = self.observation_agent(root)
+            task['phase'] = 'cancelled'
+            self.assertEqual(agent.observe(task)['state'], 'failed')
+            # An older agent may already have sent 'completed' and lost the
+            # acknowledgement. Reconcile the terminal job without replaying it.
+            agent.node, agent.boot, agent.client = 'node', 'boot', Mock()
+            task['lease_file'] = str(agent.tasks_dir / 'job.lease')
+            agent.save(task)
+            agent.client.request.return_value = {'jobs': [dict(id='job', fence='fence',
+                                                               session='session', state='completed')]}
+            agent.retire_stale_reports()
+            self.assertTrue(agent.tasks['job']['acked'])
+            self.assertIsNone(agent.observe(agent.tasks['job']))
 
     def test_observed_preflight_failure_is_durable_but_interrupted_launch_stays_unknown(self):
         with tempfile.TemporaryDirectory() as root:
