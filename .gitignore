@@ -8,3 +8,6 @@ dist/
 # Local ExecSnap runtime data and diagnostics
 .execsnap/
 *.log
+
+venv/
+tmp/
