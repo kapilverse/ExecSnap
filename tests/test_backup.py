@@ -1,4 +1,5 @@
 import json
+import io
 import os
 from pathlib import Path
 import tarfile
@@ -11,6 +12,47 @@ import restore_backup
 
 
 class BackupTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows filename rules")
+    def test_restore_rejects_names_that_change_meaning_on_windows(self):
+        for name in ("files/chapter:notes", "files/chapter\\notes", "files/CON.txt", "files/chapter."):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                archive = Path(tmp) / "backup.tar.gz"
+                destination = Path(tmp) / "restored"
+                with tarfile.open(archive, "w:gz") as tar:
+                    payload = b'{"format":1,"files":[]}'
+                    manifest = tarfile.TarInfo("manifest.json")
+                    manifest.size = len(payload)
+                    tar.addfile(manifest, io.BytesIO(payload))
+                    directory = tarfile.TarInfo(name)
+                    directory.type = tarfile.DIRTYPE
+                    tar.addfile(directory)
+                with self.assertRaisesRegex(ValueError, "Windows archive member"):
+                    restore_backup.restore_backup(archive, destination)
+                self.assertFalse(destination.exists())
+
+    def test_restore_checks_native_destination_before_creating_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive, destination = Path(tmp) / "backup.tar.gz", Path(tmp) / "restored"
+            with tarfile.open(archive, "w:gz") as tar:
+                payload = b'{"format":1,"files":[]}'
+                manifest = tarfile.TarInfo("manifest.json")
+                manifest.size = len(payload)
+                tar.addfile(manifest, io.BytesIO(payload))
+                directory = tarfile.TarInfo("files/chapter")
+                directory.type = tarfile.DIRTYPE
+                tar.addfile(directory)
+            resolve = Path.resolve
+            redirected = Path(tmp) / "redirected"
+            def native_resolution(path, *args, **kwargs):
+                if path.name == "chapter":
+                    return redirected
+                return resolve(path, *args, **kwargs)
+            with patch.object(Path, "resolve", native_resolution):
+                with self.assertRaisesRegex(ValueError, "outside its store directory"):
+                    restore_backup.restore_backup(archive, destination)
+            self.assertFalse(redirected.exists())
+            self.assertFalse(destination.exists())
+
     @unittest.skipUnless(os.name == "posix", "POSIX permission bits required")
     def test_backup_restores_private_and_executable_modes(self):
         with tempfile.TemporaryDirectory() as temporary:
