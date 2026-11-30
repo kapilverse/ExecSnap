@@ -3,8 +3,8 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path, PurePosixPath
-import shutil
+import os
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import tarfile
 import tempfile
 
@@ -16,15 +16,21 @@ def safe_member_path(name):
     path = PurePosixPath(name)
     if path.is_absolute() or not path.parts or ".." in path.parts or path.parts[0] not in ALLOWED_ROOTS:
         raise ValueError(f"unsafe archive member: {name}")
+    if os.name == "nt":
+        for part in path.parts:
+            if (any(char in '\\:<>"|?*' or ord(char) < 32 for char in part)
+                    or part.endswith((" ", ".")) or PureWindowsPath(part).is_reserved()):
+                raise ValueError(f"invalid Windows archive member: {name}")
     return path
 
 
 def restore_backup(archive_path, destination):
-    archive_path, destination = Path(archive_path).resolve(), Path(destination).resolve()
+    archive_path, destination = Path(archive_path), Path(destination)
     if not archive_path.is_file() or archive_path.is_symlink():
         raise ValueError("backup archive must be a regular file")
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"restore destination already exists: {destination}")
+    archive_path, destination = archive_path.resolve(), destination.resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive_path, "r:gz") as archive:
         manifest_member = archive.getmember("manifest.json")
@@ -40,13 +46,16 @@ def restore_backup(archive_path, destination):
         with tempfile.TemporaryDirectory(dir=destination.parent, prefix="execsnap-restore-") as staging:
             tree = Path(staging) / "store"
             tree.mkdir()
+            tree = tree.resolve(strict=True)
             restored = {}
             directory_modes = []
             for member in archive.getmembers():
                 if member.name == "manifest.json":
                     continue
                 relative = safe_member_path(member.name)
-                target = tree.joinpath(*relative.parts)
+                target = tree.joinpath(*relative.parts).resolve()
+                if not target.is_relative_to(tree / relative.parts[0]):
+                    raise ValueError(f"archive member resolves outside its store directory: {member.name}")
                 if member.isdir():
                     target.mkdir(parents=True, exist_ok=False)
                     directory_modes.append((target, member.mode & 0o777))
