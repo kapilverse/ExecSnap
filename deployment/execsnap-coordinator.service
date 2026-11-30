@@ -1,0 +1,35 @@
+[Unit]
+Description=ExecSnap replicated coordinator
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=execsnap
+Group=execsnap
+WorkingDirectory=/opt/execsnap
+EnvironmentFile=/etc/execsnap/coordinator.env
+ExecStart=/opt/execsnap/.venv/bin/python /opt/execsnap/coordinator_api.py --etcd-endpoint ${ETCD_ENDPOINT} --etcd-state-key /execsnap/v1/state --etcd-ca /etc/execsnap/etcd-ca.pem --etcd-cert /etc/execsnap/etcd-client.pem --etcd-private-key /etc/execsnap/etcd-client.key --etcd-token-file /etc/execsnap/etcd.token --token-file /etc/execsnap/admin.token --host 0.0.0.0 --port 8790 --tls-cert /etc/execsnap/server.pem --tls-key /etc/execsnap/server.key --max-connections 8
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=60
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=768M
+TasksMax=64
+LimitNOFILE=1024
+
+[Install]
+WantedBy=multi-user.target
