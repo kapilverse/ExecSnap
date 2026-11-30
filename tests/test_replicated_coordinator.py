@@ -1,9 +1,10 @@
 import unittest
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 from coordinator_api import Client, APIError, make_handler
 from coordination import Unauthorized
-from replicated_coordinator import ReplicatedCoordinator, Unavailable
+from replicated_coordinator import ReplicatedCoordinator, Unavailable, FORMAT
 
 
 class MemoryAuthority:
@@ -94,6 +95,42 @@ class ReplicationTests(unittest.TestCase):
         self.store.payload = b'future-format'
         with self.assertRaises(Unavailable), self.first.operation():
             pass
+
+    def test_empty_database_never_silently_creates_new_cluster_identity(self):
+        self.store.payload = FORMAT
+        revision = self.store.revision
+        with self.assertRaises(Unavailable), self.first.operation():
+            pass
+        self.assertEqual(self.store.revision, revision)
+
+    def test_monitoring_counts_are_bounded_and_secret_free(self):
+        with self.first.operation() as c:
+            c.add_node('node', 's' * 48, 1, {})
+            self.submit(c, 'queued')
+            status = c.operational_status()
+            self.assertEqual(status['jobs'], {'queued': 1})
+            self.assertEqual(status['nodes'], {'total': 1, 'online': 0})
+            self.assertNotIn('s' * 48, str(status))
+
+    def test_local_concurrency_does_not_starve_heartbeat_publication(self):
+        def submit(index):
+            with self.first.operation() as c:
+                return self.submit(c, 'parallel-' + str(index))['id']
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            jobs = list(pool.map(submit, range(16)))
+        self.assertEqual(len(set(jobs)), 16)
+        with self.second.operation() as c:
+            self.assertEqual(len(c.list_jobs()), 16)
+
+    def test_read_only_poll_does_not_invalidate_inflight_writer(self):
+        with self.first.operation() as writer:
+            self.submit(writer, 'writer')
+            revision = self.store.revision
+            with self.second.operation() as reader:
+                self.assertEqual(reader.list_jobs(), [])
+            self.assertEqual(self.store.revision, revision)
+        with self.second.operation() as reader:
+            self.assertEqual(len(reader.list_jobs()), 1)
 
     def test_http_never_acknowledges_failed_commit(self):
         server = ThreadingHTTPServer(('127.0.0.1', 0), make_handler(self.first, 't' * 48))
