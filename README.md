@@ -114,6 +114,8 @@ ExecSnap uses filesystem reflinks when the storage supports them. Otherwise, it 
 
 ## Independent execution branches
 
+On Linux, `stop NAME` checks the recorded workload identity and signals it through a PID file descriptor. Older managed-run records that contain only a PID require manual verification of the workload before stopping it.
+
 Use `fork` to record ancestry and `start` to launch one execution from that reference. A start creates a fresh copy of the captured data, mounts it at the original path in a private mount namespace, and asks CRIU to restore the task stopped. The supervisor verifies the task and its resources before resuming it.
 
 See [Phase 3 commands, workload requirements and verification](PHASE3.md).
@@ -165,10 +167,11 @@ Mutating API calls support `Idempotency-Key`, so a retry cannot accidentally lau
 ## 🛡️ Safety first
 
 - Every checkpoint object is content-addressed and verified.
-- `fsck` audits references, objects, filesystem snapshots, and delta archives.
+- `fsck` checks snapshot parent links for missing references and cycles, and verifies objects, filesystem snapshots, and delta archives. Offline backup runs this audit before creating an archive.
 - Snapshot deletion and garbage collection are dry-run by default.
-- A snapshot cannot be deleted while branches or deltas still depend on it.
+- The deletion preview lists each writable workspace that uses the snapshot as its base. Deletion is blocked while any workspace, branch, delta, execution-branch run, or checkpoint set depends on it.
 - Backups carry a file-hash manifest; restore verifies it before publishing recovered data.
+- Restore checks each member's native destination before writing. On Windows, archive names must also be valid Windows filenames.
 
 ```bash
 # Inspect first. Add --apply only after reviewing the result.
