@@ -296,6 +296,20 @@ class Coordinator:
             self._expire(connection)
             return [self._job(row) for row in connection.execute("SELECT * FROM jobs ORDER BY created,id")]
 
+    def operational_status(self):
+        """Bounded, secret-free counts suitable for monitoring collectors."""
+        with self.transaction() as connection:
+            self._expire(connection)
+            counts = {}
+            for table in ('jobs', 'checkpoint_sets', 'recovery_sets'):
+                counts[table] = {row['state']: row['count'] for row in connection.execute(
+                    'SELECT state, COUNT(*) AS count FROM ' + table + ' GROUP BY state')}
+            counts['nodes'] = dict(connection.execute(
+                'SELECT COUNT(*) AS total, SUM(CASE WHEN last_seen>? THEN 1 ELSE 0 END) AS online FROM nodes',
+                (self.clock() - self.lease_seconds,)).fetchone())
+            counts['nodes']['online'] = counts['nodes']['online'] or 0
+            return counts
+
     def lookup_request(self, kind, key):
         """Read-only reconciliation of an operation after a lost create response."""
         name(key)
