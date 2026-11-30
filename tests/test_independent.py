@@ -68,7 +68,8 @@ class IndependentBranchTests(unittest.TestCase):
         path = self.store / "runs/a.json"
         path.parent.mkdir()
         execsnap.write_runtime(path, record, exclusive=True)
-        with patch.object(execsnap.branch_runtime, "identity", return_value={"start_ticks": 2}), \
+        with patch.object(execsnap.sys, "platform", "linux"), \
+                patch.object(execsnap.branch_runtime, "identity", return_value={"start_ticks": 2}), \
                 patch.object(execsnap.os, "pidfd_open", create=True) as open_fd:
             execsnap.stop_run(self.args)
             open_fd.assert_not_called()
