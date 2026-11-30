@@ -1,5 +1,18 @@
 # Native validation of phases 4–6
 
+## Additional native branch and coordinator backup checks — 30 November 2026
+
+`sudo python3 tests/linux_independent_smoke.py` passed with native CRIU in Ubuntu
+WSL2 on kernel 6.18.58.1-microsoft-standard-WSL2. Diagnostics were printed at
+`/tmp/execsnap-phase3-zqr35amd`. This is evidence for that WSL2 environment, not
+the user's separate dual-boot Linux installation.
+
+`python3 -m unittest discover -s tests -p test_coordinator_backup.py -q` passed
+two tests on Windows and WSL2 Linux. They cover committed coordinator state and
+identity in an online SQLite backup, refusal to overwrite, and rejection/cleanup
+of an invalid database. This does not establish high availability or disaster
+recovery acceptance; independent-node failover and broader hardening remain.
+
 These results were obtained on 29 November 2026 against the original project directory. The changes were tested in place.
 
 ## Regression suite
