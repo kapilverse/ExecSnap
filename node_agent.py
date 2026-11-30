@@ -14,7 +14,7 @@ import time
 import uuid
 
 import branch_runtime
-from coordination import name, snapshot_identity
+from coordination import TERMINAL, name, snapshot_identity
 from coordinator_api import Client, APIError
 import execsnap
 from execsnap_service import load_token
@@ -85,6 +85,11 @@ class Agent:
     def observe(self, task):
         if task.get("acked") or task["session"] != self.session:
             return None
+        # Older agents used 'cancelled' for every pre-launch refusal. The
+        # coordinator decides whether a stop was requested for this assignment.
+        if task.get("phase") in ("not_started", "cancelled"):
+            return {"id": task["id"], "fence": task["fence"], "state": "failed",
+                    "error": task.get("error", "execution did not start")}
         path = self.store / "runs" / (task["run"] + ".json")
         record = json.loads(path.read_text()) if path.exists() else None
         if record and record.get("identity"):
@@ -128,30 +133,28 @@ class Agent:
             self.save(task)
         if record is None and task.get('phase') == 'failed':
             return {'id': task['id'], 'fence': task['fence'], 'state': 'failed', 'error': task['error']}
-        if task.get("phase") == "cancelled":
-            return {"id": task["id"], "fence": task["fence"], "state": "completed"}
         # An interrupted launch with no durable runtime identity stays unresolved.
         return {"id": task["id"], "fence": task["fence"], "state": "unknown",
                 "error": "launch outcome needs inspection"}
 
     def launch(self, job, deadline):
         task = {"id": job["id"], "fence": job["fence"], "session": self.session,
-                "run": job["request"]["run"], "phase": "reserved",
+                "run": job["request"]["run"],
                 "lease_file": str(self.tasks_dir / (job["id"] + ".lease"))}
         if job['request'].get('recovery'):
             task['release_file'] = str(self.tasks_dir / (job['id'] + '-' + job['fence'] + '.release'))
+        if job["stop_requested"]:
+            task["error"] = "execution cancelled before launch"
+        elif self.stopping:
+            task["error"] = "node agent stopping before launch"
+        elif self.catalog.get(job["request"]["snapshot"]) != job["request"]["identity"]:
+            task["error"] = "assigned checkpoint missing or changed before launch"
+        if "error" in task:
+            task["phase"] = "not_started"
+            self.renew(task, 0)
+            self.save(task)
+            return
         self.renew(task, deadline)
-        self.save(task)
-        if job["stop_requested"] or self.stopping:
-            task["phase"] = "cancelled"
-            self.renew(task, 0)
-            self.save(task)
-            return
-        if self.catalog.get(job["request"]["snapshot"]) != job["request"]["identity"]:
-            task["phase"] = "cancelled"
-            self.renew(task, 0)
-            self.save(task)
-            return
         task["phase"] = "launching"
         self.save(task)
         env = dict(os.environ, EXECSNAP_STORE=str(self.store))
@@ -176,7 +179,8 @@ class Agent:
         owners = {job["id"]: job for job in remote}
         for task in self.tasks.values():
             job = owners.get(task["id"])
-            if job is None or job["fence"] != task["fence"] or job["session"] != task["session"]:
+            if (job is None or job["fence"] != task["fence"] or job["session"] != task["session"]
+                    or job["state"] in TERMINAL):
                 self.renew(task, 0)
                 self.save({**task, "acked": True})
 
