@@ -93,6 +93,18 @@ This confirmation ends the old assignment and changes its fencing token. Later r
 
 Preserve the coordinator database, including SQLite WAL state, and each agent's session/tasks directory. Use SQLite's backup API or stop the coordinator for a consistent database backup. The existing immutable-checkpoint backup covers the node's snapshot objects. Coordinator state and runtime ownership records have their own lifecycle.
 
+An online coordinator database backup can be created without copying a live WAL:
+
+```bash
+python3 coordinator_backup.py /var/lib/execsnap-cluster/control.db /secure/backups/control-backup.db
+```
+
+The command uses SQLite's online backup API, verifies database integrity and the
+cluster identity, and refuses to overwrite a destination. Protect the backup: it
+contains coordinator state and credential hashes. This is a point-in-time backup,
+not replicated state or automatic failover. Keep node stores and ownership records
+separately, and reconcile running workloads before restoring coordinator state.
+
 ## Scope
 
 The coordinator runs as one service with a local SQLite database. Nodes are trusted privileged Linux hosts. Placement uses per-node execution slots and labels. Checkpoints are provisioned onto nodes through the Phase 6 import workflow. Keep executable paths, dependencies and application data paths compatible with that checkpoint.
