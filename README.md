@@ -1,6 +1,15 @@
+<div align="center">
+
 #  ExecSnap
 
+[![CRIU](https://img.shields.io/badge/CRIU-4.2%20%7C%204.2.1-blue?style=flat-square)](#validation-status--30-november-2026)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20(portable)-informational?style=flat-square)](#tested-environments)
+[![Orchestration](https://img.shields.io/badge/control%20plane-etcd%20HA%20%7C%20Kubernetes-teal?style=flat-square)](#high-availability-and-operations)
+[![Status](https://img.shields.io/badge/status-validated%20profiles-success?style=flat-square)](#whats-next)
+
  **Checkpoint a running Linux process. Branch it. Restore it. Keep going.**
+
+</div>
 
 ExecSnap is a CRIU-powered Linux platform for capturing live process state and bringing it back later. It combines private execution branches, incremental storage, cross-host migration, coordinated checkpoint/recovery groups, and Kubernetes request integration.
 
