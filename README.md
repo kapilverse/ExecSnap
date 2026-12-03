@@ -341,8 +341,6 @@ Phase 10 adds Kubernetes custom resources for execution, checkpoint and recovery
 
 The core documented Linux workflows have passed the tests listed above. Remaining work includes:
 
-- **Phase 11 — coordinator high availability:** the current SQLite coordinator is not a replicated HA control plane. Restart and outage-fencing tests do not establish automatic coordinator failover.
-- **Phase 12 — further production hardening:** existing authentication, fencing and integrity checks do not complete this roadmap phase.
 - **Kubernetes verification:** Phase 10 integration exists, but was intentionally excluded from the latest manual test cycle.
 - **Portability and durability follow-up:** generalize the Ubuntu-specific VM module packaging and extend crash testing beyond the explicitly flushed setup.
 
